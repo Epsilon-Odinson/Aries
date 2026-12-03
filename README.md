@@ -483,3 +483,7 @@ model at build.nvidia.com and update `CHAT_MODEL` in `aries/config.py`.
 - Web search is DuckDuckGo only (no Google scraping).
 - Autonomy is scoped to a defined command set, max 5 steps, with
   confirmation before any destructive action.
+
+---
+
+© 2026 Mac-Brain Tackie. All rights reserved.
