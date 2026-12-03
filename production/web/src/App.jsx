@@ -1653,6 +1653,363 @@ function AdminPanel() {
   );
 }
 
+// Skills (Settings → Skills): money, routine, Bible verse, French,
+// CODM, weather/news and a bit of fun. Everything here is the
+// signed-in account's own; nothing is shared. Gmail, Spotify and
+// WhatsApp are deliberately NOT here — Gmail/Spotify need their
+// OAuth apps set up first, and personal WhatsApp has no one-tap
+// sign-in at all (see Settings → Connections).
+function SkillsSection() {
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [money, setMoney] = useState(null);
+  const [mKind, setMKind] = useState("expense");
+  const [mAmount, setMAmount] = useState("");
+  const [mCategory, setMCategory] = useState("");
+  const [goals, setGoals] = useState([]);
+  const [gName, setGName] = useState("");
+  const [gTarget, setGTarget] = useState("");
+  const [gDeadline, setGDeadline] = useState("");
+  const [gAdd, setGAdd] = useState({});
+  const [habits, setHabits] = useState([]);
+  const [hName, setHName] = useState("");
+  const [verse, setVerse] = useState(null);
+  const [verseTopic, setVerseTopic] = useState("");
+  const [french, setFrench] = useState(null);
+  const [quiz, setQuiz] = useState(null);
+  const [picked, setPicked] = useState({});
+  const [loadouts, setLoadouts] = useState([]);
+  const [loName, setLoName] = useState("");
+  const [loWeapon, setLoWeapon] = useState("");
+  const [loAttach, setLoAttach] = useState("");
+  const [rank, setRank] = useState(null);
+  const [rTier, setRTier] = useState("Master");
+  const [rPoints, setRPoints] = useState("");
+  const [mythic, setMythic] = useState([]);
+  const [mdName, setMdName] = useState("");
+  const [mdDate, setMdDate] = useState("");
+  const [drawName, setDrawName] = useState("");
+  const [drawResult, setDrawResult] = useState(null);
+  const [place, setPlace] = useState("Kintampo");
+  const [weather, setWeather] = useState(null);
+  const [newsTopic, setNewsTopic] = useState("");
+  const [news, setNews] = useState(null);
+  const [funResult, setFunResult] = useState("");
+
+  const loadAll = useCallback(async () => {
+    try { setMoney(await api.money()); } catch { /* next time */ }
+    try { setGoals((await api.goals()).goals || []); } catch { /* next time */ }
+    try { setHabits((await api.habits()).habits || []); } catch { /* next time */ }
+    try { setVerse((await api.verse()).verse); } catch { /* next time */ }
+    try { setFrench(await api.french()); } catch { /* next time */ }
+    try { setLoadouts((await api.loadouts()).loadouts || []); } catch { /* next time */ }
+    try { setRank(await api.rankState()); } catch { /* next time */ }
+    try { setMythic((await api.mythicDrops()).drops || []); } catch { /* next time */ }
+  }, []);
+  useEffect(() => { loadAll(); }, [loadAll]);
+
+  return (
+    <section>
+      <h3>Skills</h3>
+      <p className="fine">Money, routine, a daily verse, French, CODM and more — all yours, all free, no extra accounts. In chat you can also say “I spent GH₵20 on food”, “mark prayer done”, “verse for today” or “flip a coin”.</p>
+      {msg && <p className="notice">{msg}</p>}
+
+      <h3>Money</h3>
+      {money && (
+        <p>This month: spent <strong>{money.month.spent}</strong>, earned <strong>{money.month.income}</strong>.
+          {money.month.by_category.length > 0 && ` Biggest: ${money.month.by_category.slice(0, 3).map((c) => `${c.category} ${c.spent}`).join(", ")}.`}</p>
+      )}
+      <div className="mem-add">
+        <select value={mKind} onChange={(e) => setMKind(e.target.value)}>
+          <option value="expense">Spent</option>
+          <option value="income">Earned</option>
+        </select>
+        <input value={mAmount} onChange={(e) => setMAmount(e.target.value)} placeholder="Amount — e.g. 20" inputMode="decimal" />
+        <input value={mCategory} onChange={(e) => setMCategory(e.target.value)} placeholder="On what? — e.g. food" />
+        <button disabled={busy} onClick={async () => {
+          if (!mAmount.trim()) { setMsg("How much?"); return; }
+          setBusy(true);
+          try {
+            await api.addMoney({ kind: mKind, amount: Number(mAmount), category: mCategory.trim() || "general" });
+            setMAmount(""); setMCategory("");
+            setMsg("Logged.");
+            await loadAll();
+          } catch (e) { setMsg(e.message || "Could not log that."); }
+          setBusy(false);
+        }}>Log it</button>
+      </div>
+      {(money?.entries || []).length > 0 && (
+        <ul className="mem-list">
+          {money.entries.slice(0, 10).map((e) => (
+            <li key={e.id}>
+              <span>{e.kind === "income" ? "＋" : "－"} {e.amount} · {e.category} · {e.date}</span>
+              <span className="mem-actions">
+                <button onClick={async () => { await api.deleteMoney(e.id).catch((err) => setMsg(err.message)); await loadAll(); }}>Delete</button>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <h3>Savings goals</h3>
+      <div className="mem-add">
+        <input value={gName} onChange={(e) => setGName(e.target.value)} placeholder="Goal — e.g. Phone fund" />
+        <input value={gTarget} onChange={(e) => setGTarget(e.target.value)} placeholder="Target GH₵" inputMode="decimal" />
+        <input type="date" value={gDeadline} onChange={(e) => setGDeadline(e.target.value)} />
+        <button disabled={busy} onClick={async () => {
+          if (!gName.trim() || !gTarget.trim()) { setMsg("Give the goal a name and a target."); return; }
+          setBusy(true);
+          try {
+            await api.addGoal({ name: gName.trim(), target: Number(gTarget), deadline: gDeadline || null });
+            setGName(""); setGTarget(""); setGDeadline("");
+            await loadAll();
+          } catch (e) { setMsg(e.message || "Could not add the goal."); }
+          setBusy(false);
+        }}>Add goal</button>
+      </div>
+      {goals.length === 0 && <p className="fine">No goals yet.</p>}
+      <ul className="mem-list">
+        {goals.map((g) => (
+          <li key={g.id}>
+            <span><strong>{g.name}</strong> · {g.saved} of {g.target} ({g.percent}%){g.deadline ? ` · by ${g.deadline}` : ""}</span>
+            <span className="mem-actions">
+              <input
+                style={{ width: "90px" }}
+                value={gAdd[g.id] || ""}
+                onChange={(e) => setGAdd({ ...gAdd, [g.id]: e.target.value })}
+                placeholder="Add GH₵"
+                inputMode="decimal"
+              />
+              <button disabled={busy} onClick={async () => {
+                if (!gAdd[g.id]) return;
+                setBusy(true);
+                try {
+                  await api.addToGoal(g.id, Number(gAdd[g.id]));
+                  setGAdd({ ...gAdd, [g.id]: "" });
+                  await loadAll();
+                } catch (e) { setMsg(e.message || "Could not add to the goal."); }
+                setBusy(false);
+              }}>Add</button>
+              <button onClick={async () => { if (confirm(`Delete the ${g.name} goal?`)) { await api.deleteGoal(g.id).catch((e) => setMsg(e.message)); await loadAll(); } }}>Delete</button>
+            </span>
+          </li>
+        ))}
+      </ul>
+
+      <h3>Routine</h3>
+      <p className="fine">Habits you want to keep — Aries counts the streak. Say “mark prayer done” in chat too.</p>
+      <div className="mem-add">
+        <input value={hName} onChange={(e) => setHName(e.target.value)} placeholder="A habit — e.g. Prayer" />
+        <button disabled={busy} onClick={async () => {
+          if (!hName.trim()) return;
+          setBusy(true);
+          try {
+            await api.addHabit(hName.trim());
+            setHName("");
+            await loadAll();
+          } catch (e) { setMsg(e.message || "Could not add the habit."); }
+          setBusy(false);
+        }}>Add habit</button>
+      </div>
+      {habits.length === 0 && <p className="fine">No habits yet.</p>}
+      <ul className="mem-list">
+        {habits.map((h) => (
+          <li key={h.id}>
+            <span><strong>{h.name}</strong> · {h.current_streak} day streak · longest {h.longest_streak}{h.done_today ? " · done today ✓" : ""}</span>
+            <span className="mem-actions">
+              {!h.done_today && <button disabled={busy} onClick={async () => { setBusy(true); try { await api.checkinHabit(h.id); await loadAll(); } catch (e) { setMsg(e.message); } setBusy(false); }}>Done today</button>}
+              <button onClick={async () => { if (confirm(`Delete the ${h.name} habit?`)) { await api.deleteHabit(h.id).catch((e) => setMsg(e.message)); await loadAll(); } }}>Delete</button>
+            </span>
+          </li>
+        ))}
+      </ul>
+
+      <h3>Bible verse</h3>
+      {verse && (
+        <div className="shot-desc">
+          <p>“{verse.text}”</p>
+          <p><strong>— {verse.ref}</strong></p>
+        </div>
+      )}
+      <div className="mem-add">
+        <input value={verseTopic} onChange={(e) => setVerseTopic(e.target.value)} placeholder="A topic — e.g. strength, peace, hope" />
+        <button disabled={busy} onClick={async () => {
+          setBusy(true);
+          try { setVerse((await api.verse(verseTopic.trim() || null)).verse); }
+          catch (e) { setMsg(e.message || "No verse on that topic."); }
+          setBusy(false);
+        }}>Find a verse</button>
+      </div>
+
+      <h3>French practice</h3>
+      {french && <p>Word of the day: <strong>{french.word_of_day.fr}</strong> — {french.word_of_day.en}.</p>}
+      <button disabled={busy} onClick={async () => {
+        setBusy(true);
+        try {
+          setQuiz((await api.frenchQuiz(5)).questions || []);
+          setPicked({});
+        } catch (e) { setMsg(e.message || "Could not start the quiz."); }
+        setBusy(false);
+      }}>Start a quick quiz (5 words)</button>
+      {quiz && quiz.map((q, qi) => (
+        <div key={qi} className="shot-desc">
+          <p><strong>What does “{q.fr}” mean?</strong></p>
+          {q.options.map((opt) => {
+            const chosen = picked[qi];
+            const isAnswer = opt === q.answer;
+            const label = chosen
+              ? (isAnswer ? "✓ " : (chosen === opt ? "✗ " : ""))
+              : "";
+            return (
+              <button key={opt} disabled={!!chosen} onClick={() => setPicked({ ...picked, [qi]: opt })} style={chosen && isAnswer ? { outline: "2px solid green" } : undefined}>
+                {label}{opt}
+              </button>
+            );
+          })}
+          {picked[qi] && (
+            <p>{picked[qi] === q.answer ? "Correct." : `Not quite — “${q.fr}” means ${q.answer}.`}</p>
+          )}
+        </div>
+      ))}
+
+      <h3>CODM</h3>
+      <p className="fine">Your loadouts, rank and Mythic Drop countdowns. Lucky Draw prices are looked up live — never guessed, never hard-coded.</p>
+      {rank?.latest
+        ? <p>Current rank: <strong>{rank.latest.tier}</strong>{rank.latest.points ? ` (${rank.latest.points} points)` : ""}{rank.latest.next_tier ? ` — next up: ${rank.latest.next_tier}.` : " — top of the ladder."}</p>
+        : <p className="fine">No rank saved yet.</p>}
+      <div className="mem-add">
+        <select value={rTier} onChange={(e) => setRTier(e.target.value)}>
+          {(rank?.tiers || ["Rookie", "Veteran", "Elite", "Pro", "Master", "Legendary"]).map((t) => (
+            <option key={t} value={t}>{t}</option>
+          ))}
+        </select>
+        <input value={rPoints} onChange={(e) => setRPoints(e.target.value)} placeholder="Points (optional)" inputMode="numeric" />
+        <button disabled={busy} onClick={async () => {
+          setBusy(true);
+          try {
+            await api.logRank({ tier: rTier, points: Number(rPoints) || 0 });
+            setRPoints("");
+            await loadAll();
+          } catch (e) { setMsg(e.message || "Could not save the rank."); }
+          setBusy(false);
+        }}>Log rank</button>
+      </div>
+      <h3>Loadouts</h3>
+      <div className="mem-add">
+        <input value={loName} onChange={(e) => setLoName(e.target.value)} placeholder="Loadout name — e.g. Ranked AR" />
+        <input value={loWeapon} onChange={(e) => setLoWeapon(e.target.value)} placeholder="Weapon — e.g. AK-47" />
+        <input value={loAttach} onChange={(e) => setLoAttach(e.target.value)} placeholder="Attachments, comma-separated" />
+        <button disabled={busy} onClick={async () => {
+          if (!loName.trim() || !loWeapon.trim()) { setMsg("Give the loadout a name and a weapon."); return; }
+          setBusy(true);
+          try {
+            await api.addLoadout({
+              name: loName.trim(),
+              weapon: loWeapon.trim(),
+              attachments: loAttach.split(",").map((a) => a.trim()).filter(Boolean),
+            });
+            setLoName(""); setLoWeapon(""); setLoAttach("");
+            await loadAll();
+          } catch (e) { setMsg(e.message || "Could not save the loadout."); }
+          setBusy(false);
+        }}>Save loadout</button>
+      </div>
+      {loadouts.length === 0 && <p className="fine">No loadouts yet.</p>}
+      <ul className="mem-list">
+        {loadouts.map((l) => (
+          <li key={l.id}>
+            <span><strong>{l.name}</strong> · {l.weapon}{l.attachments?.length ? ` — ${l.attachments.join(", ")}` : ""}</span>
+            <span className="mem-actions">
+              <button onClick={async () => { if (confirm(`Delete the ${l.name} loadout?`)) { await api.deleteLoadout(l.id).catch((e) => setMsg(e.message)); await loadAll(); } }}>Delete</button>
+            </span>
+          </li>
+        ))}
+      </ul>
+      <h3>Mythic Drop countdown</h3>
+      <div className="mem-add">
+        <input value={mdName} onChange={(e) => setMdName(e.target.value)} placeholder="Drop name — e.g. Mythic AK-47" />
+        <input type="date" value={mdDate} onChange={(e) => setMdDate(e.target.value)} />
+        <button disabled={busy} onClick={async () => {
+          if (!mdName.trim() || !mdDate) { setMsg("Give the drop a name and a date."); return; }
+          setBusy(true);
+          try {
+            await api.addMythic({ name: mdName.trim(), drop_date: mdDate });
+            setMdName(""); setMdDate("");
+            await loadAll();
+          } catch (e) { setMsg(e.message || "Could not add the drop."); }
+          setBusy(false);
+        }}>Add drop</button>
+      </div>
+      {mythic.length === 0 && <p className="fine">No drops counted down yet.</p>}
+      <ul className="mem-list">
+        {mythic.map((d) => (
+          <li key={d.id}>
+            <span><strong>{d.name}</strong> · {d.drop_date} · {d.days_left === 0 ? "today!" : d.days_left === 1 ? "1 day left" : d.days_left > 1 ? `${d.days_left} days left` : `${-d.days_left} days ago`}</span>
+            <span className="mem-actions">
+              <button onClick={async () => { if (confirm(`Remove ${d.name}?`)) { await api.deleteMythic(d.id).catch((e) => setMsg(e.message)); await loadAll(); } }}>Remove</button>
+            </span>
+          </li>
+        ))}
+      </ul>
+      <h3>Lucky Draw checker</h3>
+      <p className="fine">Name the draw and Aries checks the web live for it — prices vary by draw and region, so it shows its sources instead of quoting a fixed number.</p>
+      <div className="mem-add">
+        <input value={drawName} onChange={(e) => setDrawName(e.target.value)} placeholder="Draw name — e.g. Mythic AK-47" />
+        <button disabled={busy} onClick={async () => {
+          if (!drawName.trim()) { setMsg("Which draw?"); return; }
+          setBusy(true);
+          setDrawResult(null);
+          try { setDrawResult(await api.luckyDraw(drawName.trim())); }
+          catch (e) { setMsg(e.message || "Could not check that draw."); }
+          setBusy(false);
+        }}>Check the draw</button>
+      </div>
+      {drawResult && (
+        <div className="shot-desc">
+          <p><strong>{drawResult.draw}</strong></p>
+          {drawResult.results.map((r, i) => (
+            <p key={i}><a href={r.url} target="_blank" rel="noreferrer">{r.title}</a> ({r.publisher}) — {r.snippet}</p>
+          ))}
+          <p className="fine">{drawResult.note}</p>
+        </div>
+      )}
+
+      <h3>Weather &amp; news</h3>
+      <p className="fine">No extra key — these go through Aries' web search, with sources.</p>
+      <div className="mem-add">
+        <input value={place} onChange={(e) => setPlace(e.target.value)} placeholder="Place — e.g. Kintampo" />
+        <button disabled={busy} onClick={async () => {
+          setBusy(true);
+          try { setWeather(await api.weather(place.trim() || "Kintampo")); }
+          catch (e) { setMsg(e.message || "Could not check the weather."); }
+          setBusy(false);
+        }}>Weather</button>
+        <input value={newsTopic} onChange={(e) => setNewsTopic(e.target.value)} placeholder="News topic (optional)" />
+        <button disabled={busy} onClick={async () => {
+          setBusy(true);
+          try { setNews(await api.news(newsTopic.trim() || null)); }
+          catch (e) { setMsg(e.message || "Could not check the news."); }
+          setBusy(false);
+        }}>News</button>
+      </div>
+      {weather?.results?.map((r, i) => (
+        <p key={i}><a href={r.url} target="_blank" rel="noreferrer">{r.title}</a> ({r.publisher}) — {r.snippet}</p>
+      ))}
+      {news?.results?.map((r, i) => (
+        <p key={i}><a href={r.url} target="_blank" rel="noreferrer">{r.title}</a> ({r.publisher}) — {r.snippet}</p>
+      ))}
+
+      <h3>Fun</h3>
+      <div className="mem-add">
+        <button disabled={busy} onClick={async () => { try { setFunResult(`Coin: ${(await api.funCoin()).result}.`); } catch (e) { setMsg(e.message); } }}>Flip a coin</button>
+        <button disabled={busy} onClick={async () => { try { const r = await api.funDice(6); setFunResult(`Rolled a ${r.result} (d6).`); } catch (e) { setMsg(e.message); } }}>Roll a die</button>
+      </div>
+      {funResult && <p>{funResult}</p>}
+      <p className="fine">In chat you can also say “pick between jollof or waakye” and Aries will choose.</p>
+    </section>
+  );
+}
+
 // Study (Settings → Study): the "great teacher" skill. The user's
 // own slides, handouts and notes — Aries teaches from these first.
 // From here they can upload a file, make Anki cards from it, get a
@@ -1668,6 +2025,11 @@ function StudySection() {
   const [examName, setExamName] = useState("");
   const [examSubject, setExamSubject] = useState("");
   const [examDate, setExamDate] = useState("");
+  const [timetable, setTimetable] = useState([]);
+  const [ttDay, setTtDay] = useState((new Date().getDay() + 6) % 7);
+  const [ttStart, setTtStart] = useState("08:00");
+  const [ttEnd, setTtEnd] = useState("10:00");
+  const [ttSubject, setTtSubject] = useState("");
   const [listenText, setListenText] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -1677,6 +2039,9 @@ function StudySection() {
     } catch (e) {
       setMsg(e.message || "Could not load your study files.");
     }
+    try {
+      setTimetable((await api.timetable()).entries || []);
+    } catch { /* timetable loads next time */ }
   }, []);
   useEffect(() => { loadStudy(); }, [loadStudy]);
 
@@ -1830,6 +2195,50 @@ function StudySection() {
           </li>
         ))}
       </ul>
+
+      <h3>Timetable</h3>
+      <p className="fine">Your weekly study plan — 2-hour blocks work well, but any time range goes. In chat you can ask “what's on tomorrow?” and Aries will read this back.</p>
+      <div className="mem-add">
+        <select value={ttDay} onChange={(e) => setTtDay(Number(e.target.value))}>
+          {["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].map((d, i) => (
+            <option key={d} value={i}>{d}</option>
+          ))}
+        </select>
+        <input type="time" value={ttStart} onChange={(e) => setTtStart(e.target.value)} aria-label="Start time" />
+        <input type="time" value={ttEnd} onChange={(e) => setTtEnd(e.target.value)} aria-label="End time" />
+        <input value={ttSubject} onChange={(e) => setTtSubject(e.target.value)} placeholder="Subject — e.g. Anatomy" />
+        <button disabled={busy} onClick={async () => {
+          if (!ttSubject.trim()) { setMsg("Give the slot a subject."); return; }
+          setBusy(true);
+          try {
+            await api.addTimetable({ day: ttDay, start_time: ttStart, end_time: ttEnd, subject: ttSubject.trim() });
+            setTtSubject("");
+            setMsg("Slot added.");
+            await loadStudy();
+          } catch (e) { setMsg(e.message || "Could not add the slot."); }
+          setBusy(false);
+        }}>Add slot</button>
+      </div>
+      {timetable.length === 0 && <p className="fine">No slots yet.</p>}
+      {["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].map((dayName, d) => {
+        const slots = timetable.filter((t) => t.day === d);
+        if (!slots.length) return null;
+        return (
+          <div key={dayName}>
+            <p><strong>{dayName}</strong></p>
+            <ul className="mem-list">
+              {slots.map((t) => (
+                <li key={t.id}>
+                  <span>{t.start_time}{t.end_time ? `–${t.end_time}` : ""} · <strong>{t.subject}</strong>{t.notes ? ` — ${t.notes}` : ""}</span>
+                  <span className="mem-actions">
+                    <button onClick={async () => { if (confirm(`Remove ${t.subject} on ${dayName}?`)) { await api.deleteTimetable(t.id).catch((e) => setMsg(e.message)); await loadStudy(); } }}>Remove</button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        );
+      })}
 
       <h3>Listen</h3>
       <p className="fine">Paste a lesson or summary and hear it read aloud — same narrator voice as talk-back. Download keeps it as an MP3 you can listen to on the go (up to about 4,000 characters at a time).</p>
@@ -2142,7 +2551,7 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
     } catch (e) { setMsg(e.message); }
   }
 
-  const tabs = ["aries", "memory", "study", "more", "connections"];
+  const tabs = ["aries", "memory", "study", "skills", "more", "connections"];
   return (
     <div className="more-sheet" role="dialog" aria-label="Settings and more">
       <div className="more-head">
@@ -2285,6 +2694,8 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
       )}
 
       {tab === "study" && <StudySection />}
+
+      {tab === "skills" && <SkillsSection />}
 
       {tab === "more" && (
         <>

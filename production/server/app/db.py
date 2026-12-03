@@ -213,6 +213,113 @@ class QuizSession(Base):
     updated_at = Column(DateTime, default=datetime.utcnow)
 
 
+# ---------------------------------------------------------------- skills
+# Money, routine, CODM and timetable rows for the free skills
+# (see skills.py). Every table carries user_key, so each account
+# only ever sees its own rows — Epsilon's spending and Kelfy's
+# never cross. Money is stored in pesewas (integer) so GH₵ amounts
+# never suffer float rounding.
+
+
+class MoneyEntry(Base):
+    """One money movement: income in or spending out, in GH₵."""
+
+    __tablename__ = "money_entries"
+    id = Column(Integer, primary_key=True)
+    user_key = Column(String(64), nullable=False, default="default")
+    kind = Column(String(16), default="expense")  # income | expense
+    amount_pesewas = Column(Integer, nullable=False, default=0)
+    category = Column(String(64), default="general")
+    note = Column(String(256), default="")
+    entry_date = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SavingsGoal(Base):
+    """A savings pot with a target and a deadline, e.g. a phone fund."""
+
+    __tablename__ = "savings_goals"
+    id = Column(Integer, primary_key=True)
+    user_key = Column(String(64), nullable=False, default="default")
+    name = Column(String(256), default="")
+    target_pesewas = Column(Integer, nullable=False, default=0)
+    saved_pesewas = Column(Integer, nullable=False, default=0)
+    deadline = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Habit(Base):
+    """One routine habit the user wants to keep, e.g. prayer, gym."""
+
+    __tablename__ = "habits"
+    id = Column(Integer, primary_key=True)
+    user_key = Column(String(64), nullable=False, default="default")
+    name = Column(String(128), nullable=False, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class HabitLog(Base):
+    """One day a habit was done. One row per (habit, date)."""
+
+    __tablename__ = "habit_logs"
+    id = Column(Integer, primary_key=True)
+    user_key = Column(String(64), nullable=False, default="default")
+    habit_id = Column(Integer, nullable=False)
+    log_date = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CodmLoadout(Base):
+    """One saved CODM loadout: a weapon plus its attachments."""
+
+    __tablename__ = "codm_loadouts"
+    id = Column(Integer, primary_key=True)
+    user_key = Column(String(64), nullable=False, default="default")
+    name = Column(String(128), default="")
+    weapon = Column(String(128), default="")
+    attachments = Column(Text, default="")  # JSON list of attachment names
+    notes = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class CodmRankLog(Base):
+    """One rank snapshot, so progress over a season can be seen."""
+
+    __tablename__ = "codm_rank_logs"
+    id = Column(Integer, primary_key=True)
+    user_key = Column(String(64), nullable=False, default="default")
+    tier = Column(String(32), default="")  # Rookie … Legendary
+    points = Column(Integer, default=0)  # ranked points, if known
+    season = Column(String(64), default="")
+    recorded_at = Column(DateTime, default=datetime.utcnow)
+
+
+class MythicDrop(Base):
+    """A Mythic Drop the user is counting down to (date they set)."""
+
+    __tablename__ = "mythic_drops"
+    id = Column(Integer, primary_key=True)
+    user_key = Column(String(64), nullable=False, default="default")
+    name = Column(String(256), default="")
+    drop_date = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class TimetableEntry(Base):
+    """One slot in the weekly study timetable: a weekday, a time
+    range and a subject. Day 0 is Monday, 6 is Sunday."""
+
+    __tablename__ = "timetable_entries"
+    id = Column(Integer, primary_key=True)
+    user_key = Column(String(64), nullable=False, default="default")
+    day = Column(Integer, nullable=False, default=0)
+    start_time = Column(String(8), default="")  # HH:MM, 24-hour
+    end_time = Column(String(8), default="")
+    subject = Column(String(128), default="")
+    notes = Column(String(256), default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class IssueReport(Base):
     """A problem a user reported to the admin, from inside the app.
 

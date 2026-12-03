@@ -25,7 +25,7 @@ import io
 import json
 import os
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 from dotenv import load_dotenv
 
@@ -42,23 +42,32 @@ from sqlalchemy.orm import Session
 from . import auth as auth_mod
 from . import connections as conn_mod
 from . import face as face_mod
+from . import skills as skills_mod
 from . import study as study_mod
 from . import voice as voice_mod
 from .db import (
+    CodmLoadout,
+    CodmRankLog,
     Connection,
     ExamCountdown,
     FaceEnrollment,
+    Habit,
+    HabitLog,
     IssueReport,
     Memory,
     Message,
+    MoneyEntry,
+    MythicDrop,
     Permission,
     Personality,
     Profile,
     QuizSession,
+    SavingsGoal,
     Screenshot,
     StudyMaterial,
     StudySet,
     Task,
+    TimetableEntry,
     User,
     SessionLocal,
     get_db,
@@ -352,9 +361,25 @@ def _sources_json(rows) -> str:
 
 
 @app.get("/api/state")
-def state(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+def state(
+    db: Session = Depends(get_db),
+    user_key: str = Depends(current_key),
+    user: User = Depends(get_current_user),
+):
     person = _personality_dict(db, user_key)
     face = db.query(FaceEnrollment).filter_by(user_key=user_key).first()
+    # Heal an orphaned pre-accounts vault: memories stored under the
+    # legacy "default" key only reach the admin's vault when the claim
+    # runs, and the claim otherwise runs only at register/login — so
+    # an admin on a live 30-day session could keep seeing an empty
+    # vault for weeks after the rows landed. Claiming here (admin
+    # only, and only when orphaned memories exist) makes the vault
+    # list them on the next app open. Every other account is untouched.
+    if auth_mod.is_admin_username(user_key) and (
+        db.query(Memory).filter_by(user_key=auth_mod.LEGACY_USER_KEY).first()
+        is not None
+    ):
+        auth_mod.claim_default_data(db, user)
     return {
         "profile": _profile_dict(db, user_key),
         "personality": person,
@@ -831,6 +856,378 @@ def _summarize_chat(db: Session, user_key: str, text: str) -> ChatOut:
     return ChatOut(reply=summary)
 
 
+# ---------------------------------------------------------------- skills in chat
+
+# The free skills in conversation: "I spent GH₵20 on food", "verse
+# for today", "flip a coin", "what's on tomorrow". Explicit commands,
+# handled like the study ones — before memory learning and web
+# search — and they return early, so "I spent ..." is logged as
+# money, never learned as a fact about the user.
+_MONEY_LOG_RE = re.compile(
+    r"^i\s+(spent|paid|earned|made|got)\s+(.+)$", re.IGNORECASE
+)
+_MONEY_SUMMARY_RE = re.compile(
+    r"\b(how much (did i|have i) spend|my spending|money summary|"
+    r"how much (did i|have i) earn|my money)\b",
+    re.IGNORECASE,
+)
+_SAVINGS_RE = re.compile(r"\b(my savings|savings goals?)\b", re.IGNORECASE)
+_HABIT_DONE_RE = re.compile(
+    r"^(?:mark\s+(.+?)\s+done|i did\s+(.+?)\s+today|did\s+(.+?)\s+today)$",
+    re.IGNORECASE,
+)
+_HABITS_RE = re.compile(r"\b(my habits|habit streaks?|my streaks?)\b", re.IGNORECASE)
+_VERSE_RE = re.compile(r"\b(bible\s+)?verse\b", re.IGNORECASE)
+_VERSE_ABOUT_RE = re.compile(r"verse\s+about\s+(.+)$", re.IGNORECASE)
+_FRENCH_WORD_RE = re.compile(r"\bfrench word\b", re.IGNORECASE)
+_LUCKY_DRAW_RE = re.compile(r"\blucky draw\b\s*(?:for\s+|on\s+)?(.+)?$", re.IGNORECASE)
+_MYTHIC_RE = re.compile(r"\bmythic drop\b", re.IGNORECASE)
+_RANK_RE = re.compile(r"\b(my|my codm|my current)\s+rank\b|\bcodm rank\b", re.IGNORECASE)
+_COIN_RE = re.compile(r"\bflip a coin\b", re.IGNORECASE)
+_DICE_RE = re.compile(r"\broll (?:a |an )?(?:d(\d+)|die|dice)\b", re.IGNORECASE)
+_PICK_RE = re.compile(
+    r"\bpick (?:between|one of)\s+(.+)$", re.IGNORECASE
+)
+_TIMETABLE_RE = re.compile(
+    r"\bwhat'?s on (today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
+    r"|\bmy timetable\b",
+    re.IGNORECASE,
+)
+_EXAM_COUNTDOWN_RE = re.compile(
+    r"\b(how many days (until|left)|when (is|are) my exams?|exam countdown)\b",
+    re.IGNORECASE,
+)
+
+
+def _money_dict(row: MoneyEntry) -> dict:
+    return {
+        "id": row.id,
+        "kind": row.kind,
+        "amount": skills_mod.format_money(row.amount_pesewas),
+        "amount_pesewas": row.amount_pesewas,
+        "category": row.category,
+        "note": row.note,
+        "date": row.entry_date.date().isoformat() if row.entry_date else None,
+    }
+
+
+def _goal_dict(row: SavingsGoal) -> dict:
+    target = row.target_pesewas or 0
+    saved = row.saved_pesewas or 0
+    pct = round(100 * saved / target) if target else 0
+    return {
+        "id": row.id,
+        "name": row.name,
+        "target": skills_mod.format_money(target),
+        "target_pesewas": target,
+        "saved": skills_mod.format_money(saved),
+        "saved_pesewas": saved,
+        "percent": pct,
+        "left": skills_mod.format_money(max(0, target - saved)),
+        "deadline": row.deadline.date().isoformat() if row.deadline else None,
+    }
+
+
+def _habit_streak(db: Session, user_key: str, habit: Habit) -> dict:
+    logs = (
+        db.query(HabitLog)
+        .filter_by(user_key=user_key, habit_id=habit.id)
+        .all()
+    )
+    dates = {log.log_date.date() for log in logs if log.log_date}
+    today = date.today()
+    return {
+        "id": habit.id,
+        "name": habit.name,
+        "done_today": today in dates,
+        "current_streak": skills_mod.current_streak(dates),
+        "longest_streak": skills_mod.longest_streak(dates),
+        "total_days": len(dates),
+    }
+
+
+def _skill_chat(db: Session, user_key: str, text: str):
+    """One of the free-skill chat commands, or None when the message
+    is not one. Returns a ChatOut (already stored) when it matches."""
+    stripped = text.strip()
+
+    # Money: "I spent GH₵20 on food" / "I earned GH₵500 from Outlier".
+    m = _MONEY_LOG_RE.match(stripped)
+    if m:
+        verb, rest = m.group(1).lower(), m.group(2)
+        amount = skills_mod.parse_money_amount(rest)
+        if amount is None:
+            reply = "How much? Say e.g. \"I spent GH₵20 on food\"."
+            _store_reply(db, user_key, reply)
+            return ChatOut(reply=reply)
+        kind = "income" if verb in ("earned", "made", "got") else "expense"
+        category = "general"
+        cm = re.search(r"\b(?:on|from)\s+(.+)$", rest, re.IGNORECASE)
+        if cm:
+            category = cm.group(1).strip(" .!?,")[:64] or "general"
+        try:
+            pesewas = skills_mod.to_pesewas(amount)
+        except ValueError as exc:
+            _store_reply(db, user_key, str(exc))
+            return ChatOut(reply=str(exc))
+        row = MoneyEntry(
+            user_key=user_key, kind=kind, amount_pesewas=pesewas,
+            category=category, note="", entry_date=datetime.utcnow(),
+        )
+        db.add(row)
+        db.commit()
+        if kind == "income":
+            reply = f"Logged: {skills_mod.format_money(pesewas)} earned ({category})."
+        else:
+            reply = f"Logged: {skills_mod.format_money(pesewas)} spent on {category}."
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+    if _MONEY_SUMMARY_RE.search(stripped):
+        start, end = skills_mod.month_bounds()
+        rows = (
+            db.query(MoneyEntry)
+            .filter_by(user_key=user_key)
+            .filter(MoneyEntry.entry_date >= start, MoneyEntry.entry_date < end)
+            .all()
+        )
+        s = skills_mod.money_summary(rows)
+        reply = f"This month: spent {s['spent']}, earned {s['income']}."
+        if s["by_category"]:
+            top = ", ".join(f"{c['category']} {c['spent']}" for c in s["by_category"][:3])
+            reply += f" Biggest spending: {top}."
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+    if _SAVINGS_RE.search(stripped):
+        goals = db.query(SavingsGoal).filter_by(user_key=user_key).all()
+        if not goals:
+            reply = "No savings goals yet — set one in Settings → Skills → Money."
+        else:
+            lines = [
+                f"- {g['name']}: {g['saved']} of {g['target']} ({g['percent']}%)"
+                + (f", {g['left']} to go" if g["percent"] < 100 else " — done!")
+                for g in (_goal_dict(g) for g in goals)
+            ]
+            reply = "Your savings goals:\n" + "\n".join(lines)
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+
+    # Routine: "mark prayer done" / "I did gym today" / "my habits".
+    m = _HABIT_DONE_RE.match(stripped)
+    if m:
+        name = next((g for g in m.groups() if g), "").strip(" .!?,")
+        habit = (
+            db.query(Habit)
+            .filter_by(user_key=user_key)
+            .filter(Habit.name.ilike(f"%{name}%"))
+            .first()
+        )
+        if not habit:
+            reply = (
+                f"I don't have a habit called \"{name}\" — add it first in "
+                "Settings → Skills → Routine."
+            )
+            _store_reply(db, user_key, reply)
+            return ChatOut(reply=reply)
+        today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        already = (
+            db.query(HabitLog)
+            .filter_by(user_key=user_key, habit_id=habit.id)
+            .filter(HabitLog.log_date >= today)
+            .first()
+        )
+        if already:
+            info = _habit_streak(db, user_key, habit)
+            reply = f"{habit.name} is already done today — {info['current_streak']} day streak."
+        else:
+            db.add(HabitLog(user_key=user_key, habit_id=habit.id, log_date=datetime.utcnow()))
+            db.commit()
+            info = _habit_streak(db, user_key, habit)
+            reply = f"Done — {habit.name} is ticked for today. {info['current_streak']} day streak."
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+    if _HABITS_RE.search(stripped):
+        habits = db.query(Habit).filter_by(user_key=user_key).all()
+        if not habits:
+            reply = "No habits yet — add one in Settings → Skills → Routine."
+        else:
+            lines = [
+                f"- {h['name']}: {h['current_streak']} day streak"
+                + (" (done today)" if h["done_today"] else "")
+                for h in (_habit_streak(db, user_key, hb) for hb in habits)
+            ]
+            reply = "Your habits:\n" + "\n".join(lines)
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+
+    # Bible verse.
+    if _VERSE_RE.search(stripped):
+        about = _VERSE_ABOUT_RE.search(stripped)
+        verse = (
+            skills_mod.verse_about(about.group(1)) if about
+            else skills_mod.verse_of_day()
+        )
+        if not verse:
+            reply = (
+                "I don't have a verse on that topic. Try one of these: "
+                + ", ".join(skills_mod.VERSE_TOPICS) + "."
+            )
+        else:
+            reply = f"\"{verse['text']}\" — {verse['ref']}"
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+
+    # French: word of the day in chat; the quiz lives in Settings.
+    if _FRENCH_WORD_RE.search(stripped):
+        word = skills_mod.french_word_of_day()
+        reply = (
+            f"Today's French: {word['fr']} — {word['en']}."
+            " For a quick quiz, open Settings → Skills → French."
+        )
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+
+    # CODM: Lucky Draw lookup (live, never a hard-coded price),
+    # Mythic Drop countdown, current rank.
+    m = _LUCKY_DRAW_RE.search(stripped)
+    if m:
+        name = (m.group(1) or "").strip(" .!?,")
+        if not name:
+            reply = "Which draw? Say e.g. \"lucky draw Mythic AK-47\"."
+            _store_reply(db, user_key, reply)
+            return ChatOut(reply=reply)
+        found = skills_mod.lucky_draw_lookup(name)
+        if not found.get("ok"):
+            reply = found["error"]
+        else:
+            lines = [
+                f"- {r['title']} ({r['publisher']}): {r['snippet']}"
+                for r in found["results"][:3]
+            ]
+            reply = (
+                f"Here's what I found on the {name} Lucky Draw:\n"
+                + "\n".join(lines)
+                + "\n" + found["note"]
+            )
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+    if _MYTHIC_RE.search(stripped):
+        drops = (
+            db.query(MythicDrop)
+            .filter_by(user_key=user_key)
+            .order_by(MythicDrop.drop_date.asc())
+            .all()
+        )
+        upcoming = [d for d in drops if d.drop_date and d.drop_date.date() >= date.today()]
+        if not upcoming:
+            reply = (
+                "No Mythic Drop date saved — add one in Settings → Skills → CODM "
+                "and I'll count it down for you."
+            )
+        else:
+            nxt = upcoming[0]
+            days = (nxt.drop_date.date() - date.today()).days
+            when = "today!" if days == 0 else f"in {days} day{'s' if days != 1 else ''}"
+            reply = f"The {nxt.name} Mythic Drop is {when} ({nxt.drop_date.date().isoformat()})."
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+    if _RANK_RE.search(stripped):
+        latest = (
+            db.query(CodmRankLog)
+            .filter_by(user_key=user_key)
+            .order_by(CodmRankLog.recorded_at.desc())
+            .first()
+        )
+        if not latest:
+            reply = "No rank saved yet — log it in Settings → Skills → CODM."
+        else:
+            nxt = skills_mod.next_tier(latest.tier)
+            reply = f"Your last saved rank is {latest.tier}"
+            if latest.points:
+                reply += f" ({latest.points} points)"
+            reply += "."
+            if nxt:
+                reply += f" Next up: {nxt}."
+            else:
+                reply += " Top of the ladder."
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+
+    # Fun: coin, die, pick.
+    if _COIN_RE.search(stripped):
+        reply = f"{skills_mod.flip_coin()}."
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+    m = _DICE_RE.search(stripped)
+    if m:
+        sides = int(m.group(1)) if m.group(1) else 6
+        try:
+            reply = f"Rolled a {skills_mod.roll_die(sides)} (d{sides})."
+        except ValueError as exc:
+            reply = str(exc)
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+    m = _PICK_RE.search(stripped)
+    if m:
+        options = re.split(r"\s+or\s+|,\s*", m.group(1).strip(" .!?,"))
+        try:
+            reply = f"I pick: {skills_mod.pick_one(options)}."
+        except ValueError as exc:
+            reply = str(exc)
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+
+    # Timetable: "what's on tomorrow" / "my timetable".
+    m = _TIMETABLE_RE.search(stripped)
+    if m:
+        entries = db.query(TimetableEntry).filter_by(user_key=user_key).all()
+        if not entries:
+            reply = "No timetable yet — build one in Settings → Study → Timetable."
+            _store_reply(db, user_key, reply)
+            return ChatOut(reply=reply)
+        word = (m.group(1) or "").lower() if m.group(1) else ""
+        if word in ("today", "tomorrow"):
+            day = date.today().weekday()
+            if word == "tomorrow":
+                day = (day + 1) % 7
+            reply = skills_mod.describe_day(entries, day)
+        elif word:
+            reply = skills_mod.describe_day(entries, skills_mod.day_index(word))
+        else:
+            reply = "\n\n".join(
+                skills_mod.describe_day(entries, d)
+                for d in range(7)
+                if skills_mod.entries_for_day(entries, d)
+            ) or "No timetable slots yet."
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+
+    # Exam countdown in chat.
+    if _EXAM_COUNTDOWN_RE.search(stripped):
+        exams = (
+            db.query(ExamCountdown)
+            .filter_by(user_key=user_key)
+            .order_by(ExamCountdown.exam_date.asc())
+            .all()
+        )
+        if not exams:
+            reply = "No exams counted down yet — add one in Settings → Study."
+        else:
+            lines = []
+            for e in exams:
+                d = study_mod.exam_dict(e)
+                days = d["days_left"]
+                when = (
+                    "today!" if days == 0 else
+                    f"in {days} days" if days > 0 else
+                    f"{-days} days ago"
+                )
+                lines.append(f"- {d['name']} ({d['exam_date']}): {when}")
+            reply = "Your exams:\n" + "\n".join(lines)
+        _store_reply(db, user_key, reply)
+        return ChatOut(reply=reply)
+
+    return None
+
 def _prepare_chat_turn(db: Session, user_key: str, user: User, body: ChatIn, text: str):
     """Everything a chat turn does before the model is called.
 
@@ -890,6 +1287,13 @@ def _prepare_chat_turn(db: Session, user_key: str, user: User, body: ChatIn, tex
         return ("done", _make_anki(db, user_key, text))
     if _SUMMARIZE_RE.match(text.strip()):
         return ("done", _summarize_chat(db, user_key, text))
+
+    # Free skills in chat: money, habits, verse, French, CODM, fun,
+    # timetable, exam countdown. Handled here — before memory
+    # learning and web search — and they return early.
+    res = _skill_chat(db, user_key, text)
+    if res is not None:
+        return ("done", res)
 
     # Memory learning: explicit facts are held pending approval.
     pending_memory = None
@@ -1590,6 +1994,506 @@ def study_audio(body: StudyAudioIn, user: User = Depends(get_current_user)):
     except voice_mod.VoiceError as exc:
         raise HTTPException(502, str(exc)) from exc
     return Response(content=audio, media_type="audio/mpeg")
+
+
+# ---------------------------------------------------------------- study timetable
+
+# The one study piece the Teacher skill did not have: a weekly
+# timetable. Two-hour blocks are Epsilon's habit, but any time
+# range works — the UI suggests 2-hour slots and leaves the choice
+# to the user. Day 0 is Monday, 6 is Sunday.
+
+
+class TimetableIn(BaseModel):
+    day: int
+    start_time: str = ""
+    end_time: str = ""
+    subject: str
+    notes: str = ""
+
+
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+
+@app.get("/api/study/timetable")
+def list_timetable(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    rows = (
+        db.query(TimetableEntry)
+        .filter_by(user_key=user_key)
+        .order_by(TimetableEntry.day.asc(), TimetableEntry.start_time.asc())
+        .all()
+    )
+    return {
+        "entries": [
+            {
+                "id": r.id,
+                "day": r.day,
+                "day_name": skills_mod.DAY_NAMES[r.day] if 0 <= r.day <= 6 else "",
+                "start_time": r.start_time,
+                "end_time": r.end_time,
+                "subject": r.subject,
+                "notes": r.notes,
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.post("/api/study/timetable")
+def add_timetable(body: TimetableIn, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    if body.day not in range(7):
+        raise HTTPException(400, "Day must be 0 (Monday) to 6 (Sunday).")
+    if not (body.subject or "").strip():
+        raise HTTPException(400, "Give the slot a subject.")
+    start, end = (body.start_time or "").strip(), (body.end_time or "").strip()
+    if (start and not _TIME_RE.match(start)) or (end and not _TIME_RE.match(end)):
+        raise HTTPException(400, "Times are 24-hour, e.g. 08:00.")
+    if start and end and end <= start:
+        raise HTTPException(400, "The end time has to be after the start time.")
+    row = TimetableEntry(
+        user_key=user_key,
+        day=body.day,
+        start_time=start,
+        end_time=end,
+        subject=body.subject.strip()[:128],
+        notes=(body.notes or "")[:256],
+    )
+    db.add(row)
+    db.commit()
+    return {"ok": True, "id": row.id}
+
+
+@app.delete("/api/study/timetable/{entry_id}")
+def delete_timetable(entry_id: int, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    row = db.query(TimetableEntry).filter_by(id=entry_id, user_key=user_key).first()
+    if not row:
+        raise HTTPException(404, "No such timetable slot.")
+    db.delete(row)
+    db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- skills
+
+# The free skills: money, routine, Bible verse, French, CODM, fun,
+# weather/news. No new keys — verses and French come from lists in
+# skills.py, weather/news go through the existing DuckDuckGo search,
+# and Lucky Draw prices are looked up live, never hard-coded.
+# Everything is scoped to the signed-in account.
+
+
+class MoneyIn(BaseModel):
+    kind: str = "expense"  # income | expense
+    amount: float
+    category: str = "general"
+    note: str = ""
+    date: str | None = None  # YYYY-MM-DD, defaults to today
+
+
+@app.get("/api/skills/money")
+def money_state(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    start, end = skills_mod.month_bounds()
+    month_rows = (
+        db.query(MoneyEntry)
+        .filter_by(user_key=user_key)
+        .filter(MoneyEntry.entry_date >= start, MoneyEntry.entry_date < end)
+        .all()
+    )
+    recent = (
+        db.query(MoneyEntry)
+        .filter_by(user_key=user_key)
+        .order_by(MoneyEntry.entry_date.desc(), MoneyEntry.id.desc())
+        .limit(50)
+        .all()
+    )
+    return {
+        "month": skills_mod.money_summary(month_rows),
+        "entries": [_money_dict(r) for r in recent],
+    }
+
+
+@app.post("/api/skills/money")
+def add_money(body: MoneyIn, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    if body.kind not in ("income", "expense"):
+        raise HTTPException(400, "Kind must be income or expense.")
+    try:
+        pesewas = skills_mod.to_pesewas(body.amount)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    when = datetime.utcnow()
+    if body.date:
+        try:
+            when = datetime.strptime(body.date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, "Give the date as year-month-day, e.g. 2027-01-15.") from None
+    row = MoneyEntry(
+        user_key=user_key,
+        kind=body.kind,
+        amount_pesewas=pesewas,
+        category=(body.category or "general").strip()[:64] or "general",
+        note=(body.note or "")[:256],
+        entry_date=when,
+    )
+    db.add(row)
+    db.commit()
+    return {"ok": True, "entry": _money_dict(row)}
+
+
+@app.delete("/api/skills/money/{entry_id}")
+def delete_money(entry_id: int, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    row = db.query(MoneyEntry).filter_by(id=entry_id, user_key=user_key).first()
+    if not row:
+        raise HTTPException(404, "No such money entry.")
+    db.delete(row)
+    db.commit()
+    return {"ok": True}
+
+
+class GoalIn(BaseModel):
+    name: str
+    target: float
+    deadline: str | None = None  # YYYY-MM-DD
+
+
+class GoalAddIn(BaseModel):
+    amount: float
+
+
+@app.get("/api/skills/goals")
+def list_goals(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    rows = (
+        db.query(SavingsGoal)
+        .filter_by(user_key=user_key)
+        .order_by(SavingsGoal.created_at.asc())
+        .all()
+    )
+    return {"goals": [_goal_dict(r) for r in rows]}
+
+
+@app.post("/api/skills/goals")
+def add_goal(body: GoalIn, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    if not (body.name or "").strip():
+        raise HTTPException(400, "Give the goal a name.")
+    try:
+        target = skills_mod.to_pesewas(body.target)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    deadline = None
+    if body.deadline:
+        try:
+            deadline = datetime.strptime(body.deadline, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, "Give the deadline as year-month-day.") from None
+    row = SavingsGoal(
+        user_key=user_key, name=body.name.strip()[:256],
+        target_pesewas=target, saved_pesewas=0, deadline=deadline,
+    )
+    db.add(row)
+    db.commit()
+    return {"ok": True, "goal": _goal_dict(row)}
+
+
+@app.post("/api/skills/goals/{goal_id}/add")
+def add_to_goal(goal_id: int, body: GoalAddIn, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    row = db.query(SavingsGoal).filter_by(id=goal_id, user_key=user_key).first()
+    if not row:
+        raise HTTPException(404, "No such savings goal.")
+    try:
+        row.saved_pesewas += skills_mod.to_pesewas(body.amount)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    db.commit()
+    return {"ok": True, "goal": _goal_dict(row)}
+
+
+@app.delete("/api/skills/goals/{goal_id}")
+def delete_goal(goal_id: int, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    row = db.query(SavingsGoal).filter_by(id=goal_id, user_key=user_key).first()
+    if not row:
+        raise HTTPException(404, "No such savings goal.")
+    db.delete(row)
+    db.commit()
+    return {"ok": True}
+
+
+class HabitIn(BaseModel):
+    name: str
+
+
+@app.get("/api/skills/habits")
+def list_habits(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    habits = (
+        db.query(Habit)
+        .filter_by(user_key=user_key)
+        .order_by(Habit.created_at.asc())
+        .all()
+    )
+    return {"habits": [_habit_streak(db, user_key, h) for h in habits]}
+
+
+@app.post("/api/skills/habits")
+def add_habit(body: HabitIn, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(400, "Give the habit a name.")
+    if db.query(Habit).filter_by(user_key=user_key).filter(Habit.name.ilike(name)).first():
+        raise HTTPException(400, "That habit already exists.")
+    row = Habit(user_key=user_key, name=name[:128])
+    db.add(row)
+    db.commit()
+    return {"ok": True, "habit": _habit_streak(db, user_key, row)}
+
+
+@app.post("/api/skills/habits/{habit_id}/checkin")
+def checkin_habit(habit_id: int, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    habit = db.query(Habit).filter_by(id=habit_id, user_key=user_key).first()
+    if not habit:
+        raise HTTPException(404, "No such habit.")
+    today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    already = (
+        db.query(HabitLog)
+        .filter_by(user_key=user_key, habit_id=habit.id)
+        .filter(HabitLog.log_date >= today)
+        .first()
+    )
+    if not already:
+        db.add(HabitLog(user_key=user_key, habit_id=habit.id, log_date=datetime.utcnow()))
+        db.commit()
+    return {"ok": True, "habit": _habit_streak(db, user_key, habit)}
+
+
+@app.delete("/api/skills/habits/{habit_id}")
+def delete_habit(habit_id: int, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    habit = db.query(Habit).filter_by(id=habit_id, user_key=user_key).first()
+    if not habit:
+        raise HTTPException(404, "No such habit.")
+    db.query(HabitLog).filter_by(user_key=user_key, habit_id=habit.id).delete()
+    db.delete(habit)
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/skills/verse")
+def daily_verse(topic: str | None = None):
+    verse = skills_mod.verse_about(topic) if topic else skills_mod.verse_of_day()
+    if not verse:
+        raise HTTPException(
+            404,
+            "No verse on that topic — try: " + ", ".join(skills_mod.VERSE_TOPICS) + ".",
+        )
+    return {"verse": verse, "topics": skills_mod.VERSE_TOPICS}
+
+
+@app.get("/api/skills/french")
+def french_state():
+    return {
+        "word_of_day": skills_mod.french_word_of_day(),
+        "words": skills_mod.FRENCH_WORDS,
+    }
+
+
+@app.get("/api/skills/french/quiz")
+def french_quiz(count: int = 5):
+    count = max(1, min(count, 10))
+    return {"questions": skills_mod.french_quiz(count)}
+
+
+class LoadoutIn(BaseModel):
+    name: str
+    weapon: str
+    attachments: list = []
+    notes: str = ""
+
+
+@app.get("/api/codm/loadouts")
+def list_loadouts(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    rows = (
+        db.query(CodmLoadout)
+        .filter_by(user_key=user_key)
+        .order_by(CodmLoadout.created_at.desc())
+        .all()
+    )
+    return {"loadouts": [skills_mod.loadout_dict(r) for r in rows]}
+
+
+@app.post("/api/codm/loadouts")
+def add_loadout(body: LoadoutIn, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    if not (body.name or "").strip() or not (body.weapon or "").strip():
+        raise HTTPException(400, "Give the loadout a name and a weapon.")
+    row = CodmLoadout(
+        user_key=user_key,
+        name=body.name.strip()[:128],
+        weapon=body.weapon.strip()[:128],
+        attachments=json.dumps([str(a)[:128] for a in (body.attachments or [])][:10]),
+        notes=(body.notes or "")[:500],
+    )
+    db.add(row)
+    db.commit()
+    return {"ok": True, "loadout": skills_mod.loadout_dict(row)}
+
+
+@app.delete("/api/codm/loadouts/{loadout_id}")
+def delete_loadout(loadout_id: int, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    row = db.query(CodmLoadout).filter_by(id=loadout_id, user_key=user_key).first()
+    if not row:
+        raise HTTPException(404, "No such loadout.")
+    db.delete(row)
+    db.commit()
+    return {"ok": True}
+
+
+class RankIn(BaseModel):
+    tier: str
+    points: int = 0
+    season: str = ""
+
+
+@app.get("/api/codm/rank")
+def rank_state(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    rows = (
+        db.query(CodmRankLog)
+        .filter_by(user_key=user_key)
+        .order_by(CodmRankLog.recorded_at.desc(), CodmRankLog.id.desc())
+        .limit(20)
+        .all()
+    )
+    latest = rows[0] if rows else None
+    return {
+        "tiers": skills_mod.CODM_TIERS,
+        "latest": (
+            {
+                "tier": latest.tier,
+                "points": latest.points,
+                "season": latest.season,
+                "recorded_at": latest.recorded_at.isoformat() if latest.recorded_at else None,
+                "next_tier": skills_mod.next_tier(latest.tier),
+            }
+            if latest
+            else None
+        ),
+        "history": [
+            {
+                "tier": r.tier,
+                "points": r.points,
+                "season": r.season,
+                "recorded_at": r.recorded_at.isoformat() if r.recorded_at else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.post("/api/codm/rank")
+def log_rank(body: RankIn, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    if skills_mod.tier_index(body.tier) is None:
+        raise HTTPException(
+            400, "Tier must be one of: " + ", ".join(skills_mod.CODM_TIERS) + "."
+        )
+    if body.points < 0:
+        raise HTTPException(400, "Points cannot be negative.")
+    row = CodmRankLog(
+        user_key=user_key,
+        tier=skills_mod.CODM_TIERS[skills_mod.tier_index(body.tier)],
+        points=body.points,
+        season=(body.season or "")[:64],
+    )
+    db.add(row)
+    db.commit()
+    return {"ok": True, "next_tier": skills_mod.next_tier(row.tier)}
+
+
+class MythicIn(BaseModel):
+    name: str
+    drop_date: str  # YYYY-MM-DD
+
+
+@app.get("/api/codm/mythic")
+def list_mythic(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    rows = (
+        db.query(MythicDrop)
+        .filter_by(user_key=user_key)
+        .order_by(MythicDrop.drop_date.asc())
+        .all()
+    )
+    return {
+        "drops": [
+            {
+                "id": r.id,
+                "name": r.name,
+                "drop_date": r.drop_date.date().isoformat() if r.drop_date else None,
+                "days_left": (r.drop_date.date() - date.today()).days if r.drop_date else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+@app.post("/api/codm/mythic")
+def add_mythic(body: MythicIn, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    if not (body.name or "").strip():
+        raise HTTPException(400, "Give the drop a name.")
+    try:
+        drop_date = datetime.strptime(body.drop_date, "%Y-%m-%d")
+    except (ValueError, TypeError):
+        raise HTTPException(400, "Give the date as year-month-day, e.g. 2027-01-15.") from None
+    row = MythicDrop(user_key=user_key, name=body.name.strip()[:256], drop_date=drop_date)
+    db.add(row)
+    db.commit()
+    return {"ok": True, "id": row.id}
+
+
+@app.delete("/api/codm/mythic/{drop_id}")
+def delete_mythic(drop_id: int, db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    row = db.query(MythicDrop).filter_by(id=drop_id, user_key=user_key).first()
+    if not row:
+        raise HTTPException(404, "No such Mythic Drop.")
+    db.delete(row)
+    db.commit()
+    return {"ok": True}
+
+
+class LuckyDrawIn(BaseModel):
+    draw_name: str
+
+
+@app.post("/api/codm/lucky-draw")
+def lucky_draw(body: LuckyDrawIn):
+    """Look a Lucky Draw up live. No price is ever hard-coded here:
+    the answer is whatever the web says, with sources, plus the
+    warning that prices vary by draw and region."""
+    found = skills_mod.lucky_draw_lookup(body.draw_name)
+    if not found.get("ok"):
+        raise HTTPException(502, found["error"])
+    return found
+
+
+@app.get("/api/skills/weather")
+def weather(place: str | None = None):
+    found = skills_mod.weather_lookup(place or "Kintampo")
+    if not found.get("ok"):
+        raise HTTPException(502, found["error"])
+    return found
+
+
+@app.get("/api/skills/news")
+def news(topic: str | None = None):
+    found = skills_mod.news_lookup(topic or "")
+    if not found.get("ok"):
+        raise HTTPException(502, found["error"])
+    return found
+
+
+@app.get("/api/skills/fun/coin")
+def fun_coin():
+    return {"result": skills_mod.flip_coin()}
+
+
+@app.get("/api/skills/fun/dice")
+def fun_dice(sides: int = 6):
+    try:
+        return {"sides": sides, "result": skills_mod.roll_die(sides)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 # ---------------------------------------------------------------- tasks

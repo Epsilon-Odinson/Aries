@@ -383,6 +383,54 @@ export const api = {
   addExam: (exam) =>
     call("/api/study/exams", { method: "POST", body: JSON.stringify(exam) }),
   deleteExam: (id) => call(`/api/study/exams/${id}`, { method: "DELETE" }),
+  // Weekly study timetable (Settings → Study).
+  timetable: () => call("/api/study/timetable"),
+  addTimetable: (slot) =>
+    call("/api/study/timetable", { method: "POST", body: JSON.stringify(slot) }),
+  deleteTimetable: (id) => call(`/api/study/timetable/${id}`, { method: "DELETE" }),
+  // Free skills (Settings → Skills): money, savings goals, routine,
+  // Bible verse, French, CODM, weather/news. All scoped to the
+  // signed-in account by the server.
+  money: () => call("/api/skills/money"),
+  addMoney: (entry) =>
+    call("/api/skills/money", { method: "POST", body: JSON.stringify(entry) }),
+  deleteMoney: (id) => call(`/api/skills/money/${id}`, { method: "DELETE" }),
+  goals: () => call("/api/skills/goals"),
+  addGoal: (goal) =>
+    call("/api/skills/goals", { method: "POST", body: JSON.stringify(goal) }),
+  addToGoal: (id, amount) =>
+    call(`/api/skills/goals/${id}/add`, { method: "POST", body: JSON.stringify({ amount }) }),
+  deleteGoal: (id) => call(`/api/skills/goals/${id}`, { method: "DELETE" }),
+  habits: () => call("/api/skills/habits"),
+  addHabit: (name) =>
+    call("/api/skills/habits", { method: "POST", body: JSON.stringify({ name }) }),
+  checkinHabit: (id) => call(`/api/skills/habits/${id}/checkin`, { method: "POST" }),
+  deleteHabit: (id) => call(`/api/skills/habits/${id}`, { method: "DELETE" }),
+  verse: (topic) =>
+    call(`/api/skills/verse${topic ? `?topic=${encodeURIComponent(topic)}` : ""}`),
+  french: () => call("/api/skills/french"),
+  frenchQuiz: (count) => call(`/api/skills/french/quiz?count=${count || 5}`),
+  loadouts: () => call("/api/codm/loadouts"),
+  addLoadout: (loadout) =>
+    call("/api/codm/loadouts", { method: "POST", body: JSON.stringify(loadout) }),
+  deleteLoadout: (id) => call(`/api/codm/loadouts/${id}`, { method: "DELETE" }),
+  rankState: () => call("/api/codm/rank"),
+  logRank: (rank) =>
+    call("/api/codm/rank", { method: "POST", body: JSON.stringify(rank) }),
+  mythicDrops: () => call("/api/codm/mythic"),
+  addMythic: (drop) =>
+    call("/api/codm/mythic", { method: "POST", body: JSON.stringify(drop) }),
+  deleteMythic: (id) => call(`/api/codm/mythic/${id}`, { method: "DELETE" }),
+  // Lucky Draw lookup: the server checks the web live — no price is
+  // ever hard-coded, and the answer says so when it can't verify one.
+  luckyDraw: (drawName) =>
+    call("/api/codm/lucky-draw", { method: "POST", body: JSON.stringify({ draw_name: drawName }) }),
+  weather: (place) =>
+    call(`/api/skills/weather?place=${encodeURIComponent(place || "Kintampo")}`),
+  news: (topic) =>
+    call(`/api/skills/news${topic ? `?topic=${encodeURIComponent(topic)}` : ""}`),
+  funCoin: () => call("/api/skills/fun/coin"),
+  funDice: (sides) => call(`/api/skills/fun/dice?sides=${sides || 6}`),
   // A file download with the session token (the server only serves
   // the signed-in account's own files).
   downloadFile: async (path, filename) => {

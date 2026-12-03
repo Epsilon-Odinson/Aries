@@ -42,16 +42,28 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from .db import (
+    CodmLoadout,
+    CodmRankLog,
     Connection,
+    ExamCountdown,
     FaceEnrollment,
+    Habit,
+    HabitLog,
     Memory,
     Message,
+    MoneyEntry,
+    MythicDrop,
     OAuthState,
     Permission,
     Personality,
     Profile,
+    QuizSession,
+    SavingsGoal,
     Screenshot,
+    StudyMaterial,
+    StudySet,
     Task,
+    TimetableEntry,
     User,
     Session as DbSession,
     get_db,
@@ -250,7 +262,28 @@ _USER_KEY_TABLES = (
     FaceEnrollment,
     Screenshot,
     Connection,
+    MoneyEntry,
+    SavingsGoal,
+    Habit,
+    HabitLog,
+    CodmLoadout,
+    CodmRankLog,
+    MythicDrop,
+    TimetableEntry,
+    StudyMaterial,
+    StudySet,
+    ExamCountdown,
+    QuizSession,
 )
+
+
+# Tables whose user_key is unique per account: a legacy ("default")
+# row cannot simply be re-keyed when the admin already has one —
+# the bulk UPDATE would hit the unique constraint and abort the
+# whole claim, leaving every later table — including memories —
+# unmoved. For those tables the admin's own row wins and the legacy
+# row is dropped; otherwise the legacy row moves over.
+_UNIQUE_KEY_TABLES = (Profile, Personality)
 
 
 def claim_default_data(db: Session, admin: User) -> int:
@@ -260,17 +293,44 @@ def claim_default_data(db: Session, admin: User) -> int:
     there are no "default" rows left, so later calls move zero rows.
     Also renames the face-model folder data/faces/default/ to the
     admin's folder, so an enrolled face keeps working.
+
+    One table's failure must never strand the rest: the claim runs
+    one table at a time and rolls back just that table on error, so
+    a conflict on e.g. profiles can never again leave the admin's
+    memories orphaned under "default" — which is exactly how a vault
+    ends up reading "No memories yet" while the facts are still in
+    the database.
     """
     key = user_key(admin)
     moved = 0
     for model in _USER_KEY_TABLES:
-        n = (
-            db.query(model)
-            .filter_by(user_key=LEGACY_USER_KEY)
-            .update({"user_key": key})
-        )
-        moved += n
-    db.commit()
+        try:
+            if model in _UNIQUE_KEY_TABLES:
+                legacy = (
+                    db.query(model).filter_by(user_key=LEGACY_USER_KEY).first()
+                )
+                if legacy is None:
+                    continue
+                if db.query(model).filter_by(user_key=key).first() is not None:
+                    # The admin already has their own row (created by
+                    # normal use after accounts shipped) — it wins,
+                    # and the legacy row is dropped so the claim can
+                    # finish instead of dying on the unique key.
+                    db.delete(legacy)
+                else:
+                    legacy.user_key = key
+                    moved += 1
+            else:
+                moved += (
+                    db.query(model)
+                    .filter_by(user_key=LEGACY_USER_KEY)
+                    .update({"user_key": key})
+                )
+            db.commit()
+        except Exception:
+            # Never let one table block the rest (in particular the
+            # memories table): roll back just this table and move on.
+            db.rollback()
     faces_dir = os.getenv("FACES_DIR", "data/faces")
     old_dir = os.path.join(faces_dir, LEGACY_USER_KEY)
     new_dir = os.path.join(faces_dir, key)
