@@ -234,25 +234,56 @@ async function speak(text, on, onErr) {
 // thinking as he speaks. A short beat at a comma, a longer beat at a
 // full stop. Never a whole wall of text dumped at once. Tap the reply
 // to show it all instantly.
-function useTypewriter(text) {
+// Types the latest reply word by word. Streaming-aware: when the
+// reply is still growing (a streamed chat reply), the new text only
+// extends the old one, so the words already shown stay and the new
+// words are typed next — instead of restarting from the top on every
+// chunk, which would flicker and show almost nothing. A genuinely
+// new reply restarts from the top, as before.
+function useTypewriter(text, streaming) {
   const [shown, setShown] = useState("");
   const [done, setDone] = useState(true);
   const timerRef = useRef(null);
   const cancelRef = useRef(false);
+  const tokensRef = useRef([]);
+  const indexRef = useRef(0);
+  const textRef = useRef("");
 
   useEffect(() => {
-    if (!text) { setShown(""); setDone(true); return; }
-    const tokens = text.match(/\S+\s*/g) || [];
-    let i = 0;
+    if (!text) {
+      cancelRef.current = true;
+      clearTimeout(timerRef.current);
+      tokensRef.current = [];
+      indexRef.current = 0;
+      textRef.current = "";
+      setShown("");
+      setDone(true);
+      return;
+    }
+    const prev = textRef.current;
+    textRef.current = text;
+    tokensRef.current = text.match(/\S+\s*/g) || [];
     cancelRef.current = false;
-    setShown("");
+    // A new reply restarts from the top; a streaming reply only grows.
+    if (!prev || !text.startsWith(prev)) {
+      indexRef.current = 0;
+      setShown("");
+    }
     setDone(false);
     const step = () => {
       if (cancelRef.current) return;
-      i += 1;
-      setShown(tokens.slice(0, i).join(""));
-      if (i >= tokens.length) { setDone(true); return; }
-      const last = tokens[i - 1].trim().slice(-1);
+      const toks = tokensRef.current;
+      if (indexRef.current >= toks.length) {
+        // Caught up with the text so far. If the reply is still
+        // streaming, more words are coming — wait for them. If it is
+        // finished, the typing is done.
+        if (!streaming) setDone(true);
+        return;
+      }
+      indexRef.current += 1;
+      setShown(toks.slice(0, indexRef.current).join(""));
+      if (indexRef.current >= toks.length && !streaming) { setDone(true); return; }
+      const last = toks[indexRef.current - 1].trim().slice(-1);
       let delay = 55;
       if (".!?".includes(last)) delay = 320;
       else if (",;:".includes(last)) delay = 150;
@@ -260,7 +291,7 @@ function useTypewriter(text) {
     };
     timerRef.current = setTimeout(step, 150);
     return () => { cancelRef.current = true; clearTimeout(timerRef.current); };
-  }, [text]);
+  }, [text, streaming]);
 
   const finish = () => {
     cancelRef.current = true;
@@ -277,7 +308,7 @@ export default function App() {
   const [error, setError] = useState("");
   const [messages, setMessages] = useState([]);
   const lastAries = messages.filter((m) => m.role === "aries").slice(-1)[0];
-  const typed = useTypewriter(lastAries?.content || "");
+  const typed = useTypewriter(lastAries?.content || "", !!lastAries?.streaming);
   const [input, setInput] = useState("");
   const [faceState, setFaceState] = useState("idle");
   const [status, setStatus] = useState("READY");
@@ -505,28 +536,94 @@ export default function App() {
     }
     setFaceState("thinking");
     setStatus("THINKING");
-    try {
-      let res = await api.chat(msg, opts.useSearch ?? useSearch, opts.consent || {});
-      if (res.needs_permission) {
-        const ok = await askPermission(
-          res.needs_permission,
-          `Aries wants to use ${PERM_LABELS[res.needs_permission] || res.needs_permission} to answer this.`
-        );
-        if (ok) {
-          res = await api.chat(msg, opts.useSearch ?? useSearch, {
-            [res.needs_permission]: true,
-          });
-        } else {
-          // Declined: still answer the question, just without live info.
-          res = await api.chat(msg, false, {});
-        }
+    // Stream the reply into a placeholder bubble, so the first words
+    // appear as soon as the model starts answering (Hermes-style),
+    // instead of waiting for the whole reply. chatOnce returns
+    // { res, streamed } — streamed=true means the reply text is already
+    // in the placeholder (update it in place); false means the plain
+    // JSON chat answered and the reply still has to be appended.
+    let gotTokens = false;
+    let speaking = false;
+    const appendToken = (tok) => {
+      if (!tok) return;
+      gotTokens = true;
+      if (!speaking) {
+        speaking = true;
+        setFaceState("speaking");
+        setStatus("SPEAKING");
       }
+      setMessages((m) => {
+        const copy = [...m];
+        const last = copy[copy.length - 1];
+        if (last && last.streaming) {
+          copy[copy.length - 1] = { ...last, content: last.content + tok };
+        }
+        return copy;
+      });
+    };
+    const ensurePlaceholder = () => {
+      setMessages((m) => {
+        const last = m[m.length - 1];
+        if (last && last.streaming) return m;
+        return [...m, { role: "aries", content: "", streaming: true, sources: [], download: null }];
+      });
+    };
+    const resetPlaceholder = () => {
+      setMessages((m) => {
+        const copy = [...m];
+        const last = copy[copy.length - 1];
+        if (last && last.streaming) copy[copy.length - 1] = { ...last, content: "" };
+        return copy;
+      });
+    };
+    const chatOnce = async (useSearch, consent) => {
+      ensurePlaceholder();
+      gotTokens = false;
+      try {
+        const res = await api.chatStream(msg, useSearch, consent, appendToken);
+        return { res, streamed: true };
+      } catch (e) {
+        if (gotTokens) {
+          // The stream died part-way: keep the words that arrived and
+          // let the outer catch report the failure.
+          throw e;
+        }
+        // Nothing arrived: drop the empty placeholder and fall back to
+        // the plain JSON chat, so the user still gets an answer.
+        setMessages((m) => {
+          const copy = [...m];
+          const last = copy[copy.length - 1];
+          if (last && last.streaming && !last.content) copy.pop();
+          return copy;
+        });
+        const res = await api.chat(msg, useSearch, consent);
+        return { res, streamed: false };
+      }
+    };
+    const finishReply = (res, streamed) => {
       setFaceState(res.searched ? "idle" : "speaking");
       setStatus(res.searched ? "READY" : "SPEAKING");
-      setMessages((m) => [
-        ...m,
-        { role: "aries", content: res.reply, sources: res.sources || [], download: res.download || null },
-      ]);
+      if (streamed) {
+        setMessages((m) => {
+          const copy = [...m];
+          const last = copy[copy.length - 1];
+          if (last && last.streaming) {
+            copy[copy.length - 1] = {
+              ...last,
+              content: res.reply,
+              sources: res.sources || [],
+              download: res.download || null,
+              streaming: false,
+            };
+          }
+          return copy;
+        });
+      } else {
+        setMessages((m) => [
+          ...m,
+          { role: "aries", content: res.reply, sources: res.sources || [], download: res.download || null },
+        ]);
+      }
       if (res.pending_memory && !res.pending_memory.saved) {
         setNotice(`Aries learned: "${res.pending_memory.text}" — approve it in Memory.`);
       }
@@ -537,10 +634,47 @@ export default function App() {
         setStatus("READY");
       }, 2500);
       load();
+    };
+    try {
+      let { res, streamed } = await chatOnce(opts.useSearch ?? useSearch, opts.consent || {});
+      if (res.needs_permission) {
+        const ok = await askPermission(
+          res.needs_permission,
+          `Aries wants to use ${PERM_LABELS[res.needs_permission] || res.needs_permission} to answer this.`
+        );
+        if (ok) {
+          // Retry with permission: clear the first reply and stream the
+          // real answer into the same placeholder.
+          resetPlaceholder();
+          ({ res, streamed } = await chatOnce(opts.useSearch ?? useSearch, {
+            [res.needs_permission]: true,
+          }));
+        } else {
+          // Declined: still answer the question, just without live info.
+          resetPlaceholder();
+          ({ res, streamed } = await chatOnce(false, {}));
+        }
+      }
+      finishReply(res, streamed);
     } catch (e) {
       setFaceState("error");
       setStatus("ERROR");
-      setMessages((m) => [...m, { role: "aries", content: `Something went wrong: ${e.message}` }]);
+      setMessages((m) => {
+        const copy = [...m];
+        const last = copy[copy.length - 1];
+        if (last && last.streaming) {
+          if (last.content) {
+            // Keep the words that arrived; report the failure after them.
+            copy[copy.length - 1] = { ...last, streaming: false };
+            return [...copy, { role: "aries", content: `Something went wrong: ${e.message}` }];
+          }
+          // The stream (and the JSON fallback) failed: show the error
+          // in the placeholder instead of leaving an empty bubble.
+          copy[copy.length - 1] = { ...last, content: `Something went wrong: ${e.message}`, streaming: false };
+          return copy;
+        }
+        return [...m, { role: "aries", content: `Something went wrong: ${e.message}` }];
+      });
     }
   }
 

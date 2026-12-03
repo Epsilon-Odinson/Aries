@@ -232,6 +232,96 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ message, use_search: useSearch, consent }),
     }),
+  // Streaming chat (SSE, Hermes Athena pattern): the reply arrives as
+  // content events so the UI can show the first words immediately
+  // instead of waiting for the whole reply. Resolves to the same
+  // shape as api.chat (ChatOut) once the done event lands, so the
+  // caller treats both paths identically. onToken(text) is called for
+  // every content chunk. Rejects on an error event, on a failed fetch,
+  // or when the browser cannot read a response stream — the caller
+  // falls back to the plain JSON chat in those cases.
+  chatStream: async (message, useSearch, consent, onToken) => {
+    const res = await fetch(`${apiBase()}/api/chat/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      body: JSON.stringify({ message, use_search: useSearch, consent }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const err = new Error(data.detail || `Stream failed (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    if (!res.body || typeof res.body.getReader !== "function") {
+      throw new Error("This browser cannot read a streaming reply");
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let reply = "";
+    let done = null;
+    const handleEvent = (payload) => {
+      if (payload.type === "content") {
+        const text = payload.text || "";
+        reply += text;
+        if (onToken) onToken(text);
+      } else if (payload.type === "done") {
+        done = payload;
+      } else if (payload.type === "error") {
+        const err = new Error(payload.detail || "Chat stream failed");
+        err.status = payload.status;
+        throw err;
+      }
+    };
+    try {
+      for (;;) {
+        const { value, done: readerDone } = await reader.read();
+        if (value) buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const raw = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of raw.split("\n")) {
+            if (!line.startsWith("data:")) continue;
+            const text = line.slice(5).trim();
+            if (!text) continue;
+            try {
+              handleEvent(JSON.parse(text));
+            } catch {
+              // A malformed event line is skipped, never fatal.
+            }
+          }
+        }
+        if (readerDone) break;
+      }
+    } finally {
+      try { await reader.cancel(); } catch { /* already closed */ }
+    }
+    if (done) {
+      return {
+        reply: done.reply ?? reply,
+        sources: done.sources || [],
+        searched: !!done.searched,
+        pending_memory: done.pending_memory || null,
+        task_added: done.task_added || null,
+        needs_permission: done.needs_permission || null,
+        download: done.download || null,
+      };
+    }
+    // Stream ended without a done event — the text so far is the reply.
+    if (reply) {
+      return {
+        reply,
+        sources: [],
+        searched: false,
+        pending_memory: null,
+        task_added: null,
+        needs_permission: null,
+        download: null,
+      };
+    }
+    throw new Error("Chat stream ended with no reply");
+  },
   clearChat: (consent) =>
     call("/api/chat/clear", { method: "POST", body: JSON.stringify({ consent }) }),
   saveProfile: (profile) =>

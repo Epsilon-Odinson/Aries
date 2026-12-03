@@ -12,12 +12,25 @@ client, never logged, never printed, never stored in the database.
 from __future__ import annotations
 
 import base64
+import json
 import os
 
+import httpx
 import requests
 
 API_BASE_URL = "https://integrate.api.nvidia.com/v1"
 CHAT_MODEL = os.getenv("CHAT_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+# Reply cap: 4000 tokens, the value Hermes' Athena runs on the same
+# model and free tier. The old 2048 cut long replies off mid-sentence.
+# When the model still hits the cap, chat()/chat_stream() continue
+# from where it stopped instead of returning a truncated reply.
+MAX_TOKENS = 4000
+# How many times a reply that hit the token cap is continued before
+# giving up (4000 tokens x 3 calls is far more than any real reply).
+MAX_CONTINUATIONS = 2
+# The internal nudge that finishes a reply cut off by the token cap.
+# It is only ever sent to the model, never stored as a user message.
+CONTINUE_PROMPT = "Continue from exactly where you stopped. Do not repeat anything."
 # Vision model is UNCONFIRMED on NVIDIA hosting as of 2026-11-18.
 # Set VISION_MODEL only after verifying the model ID is live; the
 # screenshot endpoint falls back honestly when it is not set.
@@ -56,14 +69,20 @@ def _api_key() -> str:
     return key
 
 
-def chat(
+def _post_chat(
     messages: list[dict],
-    model: str = CHAT_MODEL,
-    temperature: float = 0.7,
-    max_tokens: int = 2048,
-    timeout: int = DEFAULT_TIMEOUT,
-) -> str:
-    """Send a chat conversation to the model and return the reply text."""
+    model: str,
+    temperature: float,
+    max_tokens: int,
+    timeout: int,
+) -> dict:
+    """One non-streaming call to the NVIDIA chat API.
+
+    Returns the first choice dict (``{"message": {...},
+    "finish_reason": ...}``). Raises :class:`AriesLLMError` with a
+    clear, user-facing message on any failure — the same messages the
+    callers have always shown.
+    """
     headers = {
         "Authorization": f"Bearer {_api_key()}",
         "Content-Type": "application/json",
@@ -121,11 +140,149 @@ def chat(
         )
     try:
         data = response.json()
-        return data["choices"][0]["message"]["content"]
+        return data["choices"][0]
     except (ValueError, KeyError, IndexError) as exc:
         raise AriesLLMError(
             f"Unexpected reply from the NVIDIA API: {response.text[:300]}"
         ) from exc
+
+
+def chat(
+    messages: list[dict],
+    model: str = CHAT_MODEL,
+    temperature: float = 0.7,
+    max_tokens: int = MAX_TOKENS,
+    timeout: int = DEFAULT_TIMEOUT,
+) -> str:
+    """Send a chat conversation to the model and return the reply text.
+
+    If the model hits the token cap mid-reply (finish_reason
+    "length"), the reply is continued from exactly where it stopped
+    — up to MAX_CONTINUATIONS times — instead of being cut off
+    mid-sentence.
+    """
+    full = ""
+    current = list(messages)
+    for _attempt in range(MAX_CONTINUATIONS + 1):
+        choice = _post_chat(current, model, temperature, max_tokens, timeout)
+        text = (choice.get("message") or {}).get("content") or ""
+        full += text
+        if choice.get("finish_reason") != "length" or not text:
+            break
+        # The model ran out of room mid-reply: continue it.
+        current = current + [
+            {"role": "assistant", "content": text},
+            {"role": "user", "content": CONTINUE_PROMPT},
+        ]
+    return full
+
+
+def _stream_error(status: int, body: str, model: str) -> AriesLLMError:
+    """The same user-facing errors as _post_chat, for the stream path."""
+    if status == 401:
+        if _is_local():
+            return AriesLLMError(
+                "NVIDIA rejected the engine key on this PC (401). "
+                "The key may be wrong, expired, or revoked — "
+                "replace it in Settings → More → Desktop (Engine key)."
+            )
+        return AriesLLMError(
+            "NVIDIA rejected the server API key (401). "
+            "The key may be wrong, expired, or revoked — "
+            "rotate it in the Render dashboard."
+        )
+    if status == 410:
+        return AriesLLMError(
+            f"NVIDIA says this model is gone (410): '{model}' may have "
+            "reached end of life. Update CHAT_MODEL to a supported model."
+        )
+    if status == 429:
+        return AriesLLMError(
+            "NVIDIA rate limit hit (429). Wait a minute and try again."
+        )
+    return AriesLLMError(f"NVIDIA API error {status}: {body[:300]}")
+
+
+def chat_stream(
+    messages: list[dict],
+    model: str = CHAT_MODEL,
+    temperature: float = 0.7,
+    max_tokens: int = MAX_TOKENS,
+    timeout: int = DEFAULT_TIMEOUT,
+):
+    """Stream a chat reply from the model, yielding text as it arrives.
+
+    The Hermes Athena pattern: ``"stream": True`` on the same model,
+    so the first words reach the caller in ~1-2s instead of after
+    the whole reply is generated. Yields str chunks. Like
+    :func:`chat`, a reply that hits the token cap (finish_reason
+    "length") is continued from exactly where it stopped, so a reply
+    is never cut off mid-sentence. Raises :class:`AriesLLMError` on
+    failure, or when the stream yields no content at all.
+    """
+    current = list(messages)
+    yielded_any = False
+    for _attempt in range(MAX_CONTINUATIONS + 1):
+        payload = {
+            "model": model,
+            "messages": current,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+        try:
+            with httpx.stream(
+                "POST",
+                f"{API_BASE_URL}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {_api_key()}",
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                },
+                json=payload,
+                timeout=timeout,
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = resp.read().decode("utf-8", "replace")
+                    raise _stream_error(resp.status_code, body, model)
+                finish_reason = None
+                partial = ""
+                for line in resp.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[len("data:"):].strip()
+                    if not data or data == "[DONE]":
+                        continue
+                    try:
+                        choice = json.loads(data)["choices"][0]
+                    except (ValueError, KeyError, IndexError, TypeError):
+                        continue
+                    if choice.get("finish_reason"):
+                        finish_reason = choice["finish_reason"]
+                    content = (choice.get("delta") or {}).get("content") or ""
+                    if content:
+                        yielded_any = True
+                        partial += content
+                        yield content
+                if finish_reason != "length" or not partial:
+                    if not yielded_any:
+                        raise AriesLLMError(
+                            "The engine came back empty — try asking again."
+                        )
+                    return
+                # The model ran out of room mid-reply: continue it.
+                current = current + [
+                    {"role": "assistant", "content": partial},
+                    {"role": "user", "content": CONTINUE_PROMPT},
+                ]
+        except httpx.TimeoutException as exc:
+            raise AriesLLMError(
+                "The NVIDIA API did not answer in time. Try again."
+            ) from exc
+        except httpx.RequestError as exc:
+            raise AriesLLMError(
+                "Could not reach the NVIDIA API. Check the server connection."
+            ) from exc
 
 
 def describe_image(image_bytes: bytes, mime: str, question: str = "") -> str:

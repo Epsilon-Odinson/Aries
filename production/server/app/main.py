@@ -33,7 +33,7 @@ load_dotenv()
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel, Field
@@ -60,11 +60,12 @@ from .db import (
     StudySet,
     Task,
     User,
+    SessionLocal,
     get_db,
     init_db,
 )
 from .auth import get_current_user, require_admin
-from .llm import AriesLLMError, chat as llm_chat, describe_image
+from .llm import AriesLLMError, chat as llm_chat, chat_stream as llm_chat_stream, describe_image
 from .memory_file import memory_file_path, read_memory_file, refresh_memory_file
 from .memory_learn import learn_from_chat
 from .permissions import (
@@ -830,11 +831,19 @@ def _summarize_chat(db: Session, user_key: str, text: str) -> ChatOut:
     return ChatOut(reply=summary)
 
 
-@app.post("/api/chat", response_model=ChatOut)
-def chat_endpoint(body: ChatIn, db: Session = Depends(get_db), user_key: str = Depends(current_key), user: User = Depends(get_current_user)):
-    text = body.message.strip()
-    if not text:
-        raise HTTPException(400, "Empty message")
+def _prepare_chat_turn(db: Session, user_key: str, user: User, body: ChatIn, text: str):
+    """Everything a chat turn does before the model is called.
+
+    Stores the user's message, then handles the deterministic turns
+    (tasks, quiz, Anki, summarize), memory learning and web search.
+    Returns (kind, payload):
+    - ("done", ChatOut) — the reply is already known (and stored);
+      the caller just returns it (or streams it as one event).
+    - ("llm", dict) — the caller must call the model with
+      payload['messages'], then finish with _finish_chat_turn.
+    """
+    db.add(Message(user_key=user_key, role="user", content=text))
+    db.commit()
     db.add(Message(user_key=user_key, role="user", content=text))
     db.commit()
 
@@ -859,7 +868,7 @@ def chat_endpoint(body: ChatIn, db: Session = Depends(get_db), user_key: str = D
             reply += f" I'll remind you at {task.due_at.strftime('%H:%M')}."
         db.add(Message(user_key=user_key, role="aries", content=reply))
         db.commit()
-        return ChatOut(reply=reply, task_added=task_added)
+        return ("done", ChatOut(reply=reply, task_added=task_added))
 
     # Study skill: quiz, Anki cards, summarize. Explicit commands,
     # handled here — before memory learning and web search — and they
@@ -867,20 +876,20 @@ def chat_endpoint(body: ChatIn, db: Session = Depends(get_db), user_key: str = D
     # never sent to a web search.
     quiz_start = _QUIZ_START_RE.search(text)
     if quiz_start:
-        return _start_quiz(db, user_key, quiz_start.group(1))
+        return ("done", _start_quiz(db, user_key, quiz_start.group(1)))
     active_quiz = study_mod.get_active_quiz(db, user_key)
     if active_quiz:
         if _QUIZ_STOP_RE.match(text.strip()):
-            return _stop_quiz(db, user_key, active_quiz)
-        return _answer_quiz(db, user_key, active_quiz, text)
+            return ("done", _stop_quiz(db, user_key, active_quiz))
+        return ("done", _answer_quiz(db, user_key, active_quiz, text))
     if _QUIZ_STOP_RE.match(text.strip()):
         reply = "No quiz is running right now."
         _store_reply(db, user_key, reply)
-        return ChatOut(reply=reply)
+        return ("done", ChatOut(reply=reply))
     if _ANKI_RE.search(text):
-        return _make_anki(db, user_key, text)
+        return ("done", _make_anki(db, user_key, text))
     if _SUMMARIZE_RE.match(text.strip()):
-        return _summarize_chat(db, user_key, text)
+        return ("done", _summarize_chat(db, user_key, text))
 
     # Memory learning: explicit facts are held pending approval.
     pending_memory = None
@@ -931,12 +940,12 @@ def chat_endpoint(body: ChatIn, db: Session = Depends(get_db), user_key: str = D
                 )
             )
             db.commit()
-            return ChatOut(
+            return ("done", ChatOut(
                 reply="I haven't checked the web — that needs your permission first.",
                 needs_permission="web_search",
                 pending_memory=pending_memory,
                 task_added=task_added,
-            )
+            ))
         try:
             sources = search_web(text, max_results=5)
             searched = True
@@ -1031,22 +1040,35 @@ def chat_endpoint(body: ChatIn, db: Session = Depends(get_db), user_key: str = D
     if search_context:
         messages.append({"role": "user", "content": search_context})
     messages += history
-    try:
-        reply = llm_chat(messages)
-    except AriesLLMError as exc:
-        reply = str(exc)
+    return ("llm", {
+        "messages": messages,
+        "sources": sources,
+        "searched": searched,
+        "pending_memory": pending_memory,
+        "task_added": task_added,
+        "text": text,
+        "save_memory": bool(body.consent.get("save_memory")),
+    })
+
+
+def _finish_chat_turn(db: Session, user_key: str, reply: str, payload: dict) -> ChatOut:
+    """Store a model reply, run auto-learn, and build the ChatOut."""
     # Deterministic guard: the prompt says the greeting is one-time-only,
     # but the model still opens replies with it. Strip it here, before the
     # reply is stored or returned, so it can never open a reply.
     reply = strip_greeting_prefix(reply)
+    sources = payload["sources"]
+    searched = payload["searched"]
+    pending_memory = payload["pending_memory"]
+    task_added = payload["task_added"]
     db.add(Message(user_key=user_key, role="aries", content=reply, sources=_sources_json(sources)))
     db.commit()
     # Auto-learn: notice durable facts about the user in ordinary chat
     # and keep them (pending approval unless consent was given). Runs
     # after the reply is produced, so learning never delays the answer.
     auto_memory = learn_from_chat(
-        db, user_key, text, reply,
-        consent=bool(body.consent.get("save_memory")),
+        db, user_key, payload["text"], reply,
+        consent=payload["save_memory"],
     )
     if auto_memory is not None:
         refresh_memory_file(db, user_key)
@@ -1059,6 +1081,104 @@ def chat_endpoint(body: ChatIn, db: Session = Depends(get_db), user_key: str = D
         pending_memory=pending_memory,
         task_added=task_added,
     )
+
+
+def _sse_event(payload: dict) -> str:
+    """One Server-Sent Event: ``data: <JSON>`` followed by a blank
+    line — the exact wire format the app's stream reader expects."""
+    return "data: " + json.dumps(payload) + "\n\n"
+
+
+def _chat_out_event(out: ChatOut) -> dict:
+    """A ChatOut as the SSE done-event payload."""
+    return {
+        "type": "done",
+        "reply": out.reply,
+        "sources": out.sources,
+        "searched": out.searched,
+        "pending_memory": out.pending_memory,
+        "task_added": out.task_added,
+        "needs_permission": out.needs_permission,
+        "download": out.download,
+    }
+
+
+@app.post("/api/chat", response_model=ChatOut)
+def chat_endpoint(body: ChatIn, db: Session = Depends(get_db), user_key: str = Depends(current_key), user: User = Depends(get_current_user)):
+    text = body.message.strip()
+    if not text:
+        raise HTTPException(400, "Empty message")
+    kind, payload = _prepare_chat_turn(db, user_key, user, body, text)
+    if kind == "done":
+        return payload
+    try:
+        reply = llm_chat(payload["messages"])
+    except AriesLLMError as exc:
+        reply = str(exc)
+    return _finish_chat_turn(db, user_key, reply, payload)
+
+
+@app.post("/api/chat/stream")
+def chat_stream_endpoint(body: ChatIn, db: Session = Depends(get_db), user_key: str = Depends(current_key), user: User = Depends(get_current_user)):
+    """Streaming twin of POST /api/chat: the same turns, but the model
+    reply arrives as SSE content events (Hermes Athena pattern) so the
+    first words reach the user in ~1-2s instead of after the whole
+    reply is generated. A done event carries the same fields as
+    ChatOut; failures arrive as error events, never as HTTP errors
+    mid-stream. Deterministic turns (tasks, quiz, Anki, summarize,
+    permission prompts) stream as one content event + done."""
+    text = body.message.strip()
+    if not text:
+        raise HTTPException(400, "Empty message")
+    kind, payload = _prepare_chat_turn(db, user_key, user, body, text)
+    if kind == "done":
+        out: ChatOut = payload
+
+        def _generate_done():
+            yield _sse_event({"type": "content", "text": out.reply})
+            yield _sse_event(_chat_out_event(out))
+
+        return StreamingResponse(_generate_done(), media_type="text/event-stream")
+
+    def _generate():
+        # The request-scoped db session is gone once the endpoint
+        # returns, so the generator opens its own session for storing
+        # the reply and running auto-learn after the stream ends.
+        db2 = SessionLocal()
+        try:
+            chunks: list[str] = []
+            # The model sometimes opens with the one-time greeting
+            # ("Aries active. Ready to cook.") which _finish_chat_turn
+            # strips from the stored reply. Strip it from the stream
+            # too, so the words on screen match the stored reply
+            # exactly and the typewriter does not restart at the end:
+            # buffer the head of the reply until it is long enough to
+            # hold the greeting, strip it once, then yield the rest
+            # as it arrives.
+            head = ""
+            head_done = False
+            try:
+                for chunk in llm_chat_stream(payload["messages"]):
+                    chunks.append(chunk)
+                    if not head_done:
+                        head += chunk
+                        if len(head) >= 80:
+                            head_done = True
+                            yield _sse_event({"type": "content", "text": strip_greeting_prefix(head)})
+                            head = ""
+                        continue
+                    yield _sse_event({"type": "content", "text": chunk})
+                if not head_done and head:
+                    yield _sse_event({"type": "content", "text": strip_greeting_prefix(head)})
+            except AriesLLMError as exc:
+                yield _sse_event({"type": "error", "detail": str(exc)})
+                return
+            out = _finish_chat_turn(db2, user_key, "".join(chunks), payload)
+            yield _sse_event(_chat_out_event(out))
+        finally:
+            db2.close()
+
+    return StreamingResponse(_generate(), media_type="text/event-stream")
 
 
 class ClearIn(BaseModel):
