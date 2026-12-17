@@ -60,6 +60,8 @@ SKILLS_REGISTRY = [
      "does": "Ask/always/never per capability, enforced server-side."},
     {"id": "pc_control", "name": "Enhanced PC control (desktop)", "free": True,
      "does": "Windows local agent: files/apps/terminal/browser, keyboard/mouse, screenshot vision; permission prompt per plan, allowlist policy, audit log, kill switch. Private only."},
+    {"id": "horus", "name": "Horus — God's Eye View", "free": True,
+     "does": "'Switch to Horus': public OSINT globe (aircraft, earthquakes, ISS, places). Separate mode, main Aries UI unchanged, every account can use it."},
     {"id": "screenshot", "name": "Screenshot help", "free": True,
      "does": "Vision description when a vision model is configured; honest fallback otherwise."},
 ]

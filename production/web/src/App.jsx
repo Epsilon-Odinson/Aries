@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Veil from "./Veil.jsx";
 import Face from "./Face.jsx";
+import Horus from "./Horus.jsx";
 import { BiometricPanel, captureFaceFrames, captureVoice, useDoubleClap } from "./Biometrics.jsx";
 import { api, local, isDesktop, getToken, setToken, getEngine, setEngine, isNetworkError } from "./api.js";
 
@@ -315,6 +316,7 @@ export default function App() {
   const [status, setStatus] = useState("READY");
   const [useSearch, setUseSearch] = useState(true);
   const [showMore, setShowMore] = useState(false);
+  const [horus, setHorus] = useState(false);
   const [moreTab, setMoreTab] = useState("aries");
   const [mini, setMini] = useState(false);
   const [talkBack, setTalkBack] = useState(true);
@@ -483,6 +485,15 @@ export default function App() {
   async function send(text, opts = {}) {
     const msg = (text ?? input).trim();
     if (!msg) return;
+    // Horus switch: typed or spoken, it never reaches chat/LLM and
+    // changes nothing about the main Aries UI.
+    if (/^(switch to horus|open horus|horus mode|god'?s eye( view)?)[.!]?$/i.test(msg)) {
+      setInput("");
+      setMessages((m) => [...m, { role: "user", content: msg },
+        { role: "aries", content: "Horus. The eye is open — public data only." }]);
+      setHorus(true);
+      return;
+    }
     setInput("");
     setMessages((m) => [...m, { role: "user", content: msg }]);
     // Desktop shell: PC actions go to the local service (local LLM
@@ -925,6 +936,18 @@ export default function App() {
   // Nobody sees chat before signing in — the login screen gates the
   // whole app. authReady says the token check has run, so a signed-in
   // user never sees the login screen flash by.
+  // PC app only (2026-12-17): no Aries website. A browser gets a
+  // plain notice; the app itself runs on the PC Epsilon gave it to.
+  if (!isDesktop) {
+    return (
+      <div className="aries-error">
+        <h1>ARIES</h1>
+        <p>Aries is a PC app. There is no website.</p>
+        <p>It is transferred by Epsilon only — install it on your PC,
+           create your own account there, and your Aries is yours alone.</p>
+      </div>
+    );
+  }
   if (!authReady) return <div className="aries-loading">ARIES — waking up…</div>;
   if (error && !data && !user) {
     return (
@@ -972,6 +995,10 @@ export default function App() {
         <span className="state-label">ARIES</span>
       </div>
 
+      {!locked && (
+        <button className="horus-btn" type="button" onClick={() => setHorus(true)}
+          title="Switch to Horus — God's Eye View" aria-label="Switch to Horus">𓂀</button>
+      )}
       {!locked && (
         <button
           className="gear-btn"
@@ -1088,6 +1115,7 @@ export default function App() {
         </div>
       )}
 
+      {horus && !locked && <Horus onExit={() => setHorus(false)} />}
       {showMore && (
         <MoreSheet
           data={data}
@@ -1518,6 +1546,7 @@ function AuthScreen({ onAuthed }) {
   const [mode, setMode] = useState("login");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [transferCode, setTransferCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [showInfo, setShowInfo] = useState(false);
@@ -1538,7 +1567,7 @@ function AuthScreen({ onAuthed }) {
     try {
       const r = mode === "login"
         ? await api.login(username.trim(), password)
-        : await api.register(username.trim(), password);
+        : await api.register(username.trim(), password, transferCode.trim());
       setToken(r.token);
       onAuthed(r.user);
     } catch (e2) {
@@ -1568,27 +1597,7 @@ function AuthScreen({ onAuthed }) {
         </div>
       )}
       <p className="auth-sub">Sign in to your own Aries. Your chats, memories and tasks are yours alone.</p>
-      <p className="fine">Signing in {engine === "local" ? "on this PC" : "in the cloud"} — {engine === "local" ? "your chats, memories and tasks live on this PC." : "your chats, memories and tasks live in your cloud account."}</p>
-      {isDesktop && (
-        <div className="toggle-row" role="group" aria-label="Where Aries runs">
-          <button
-            type="button"
-            className="pill"
-            aria-pressed={engine === "cloud"}
-            onClick={() => pickEngine("cloud")}
-          >
-            Cloud — recommended, no setup
-          </button>
-          <button
-            type="button"
-            className="pill"
-            aria-pressed={engine === "local"}
-            onClick={() => pickEngine("local")}
-          >
-            On this PC — works offline, needs your own keys
-          </button>
-        </div>
-      )}
+            <p className="fine">On this PC only. Your account, chats and memories live here — nobody else can sign in as you.</p>
       <form onSubmit={submit}>
         <input
           value={username}
@@ -1605,6 +1614,11 @@ function AuthScreen({ onAuthed }) {
           autoComplete={mode === "login" ? "current-password" : "new-password"}
           aria-label="Password"
         />
+        {mode !== "login" && (
+          <input value={transferCode} onChange={(e) => setTransferCode(e.target.value)}
+            placeholder="Transfer code from Epsilon (new accounts after the first)"
+            aria-label="Transfer code" />
+        )}
         {err && <p className="notice">{err}</p>}
         <button className="auth-btn" type="submit" disabled={busy}>
           {busy ? "…" : mode === "login" ? "Sign in" : "Create account"}
@@ -2500,6 +2514,45 @@ function VoiceSelfTest({ elevenConfigured, elevenDefaultName }) {
   );
 }
 
+
+// Chat history, decluttered: search, newest first, 20 at a time,
+// long messages collapsed until tapped. Was one giant wall of text.
+function HistoryList({ messages, onClear }) {
+  const [q, setQ] = useState("");
+  const [shown, setShown] = useState(20);
+  const [openId, setOpenId] = useState(null);
+  const all = [...messages].reverse().filter(
+    (m) => !q || m.content.toLowerCase().includes(q.toLowerCase()));
+  return (
+    <details className="set-group">
+      <summary>Chat history ({messages.length})</summary>
+      <input value={q} onChange={(e) => { setQ(e.target.value); setShown(20); }}
+        placeholder="Search history…" aria-label="Search chat history" />
+      <div className="history">
+        {all.slice(0, shown).map((m) => {
+          const long = m.content.length > 220;
+          const open = openId === m.id;
+          return (
+            <div key={m.id} className={`hist-msg ${m.role}`}
+              onClick={() => long && setOpenId(open ? null : m.id)}>
+              <strong>{m.role === "user" ? "You" : "Aries"}:</strong>{" "}
+              {long && !open ? m.content.slice(0, 220) + "… (tap to expand)" : m.content}
+              {open && m.sources?.length > 0 && <Sources sources={m.sources} />}
+            </div>
+          );
+        })}
+        {all.length === 0 && <p className="fine">Nothing matches.</p>}
+      </div>
+      {all.length > shown && (
+        <button className="pill" onClick={() => setShown((n) => n + 30)}>
+          Show older ({all.length - shown} more)
+        </button>
+      )}
+      <button onClick={onClear}>Clear chat history</button>
+    </details>
+  );
+}
+
 function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setUseSearch, talkBack, setTalkBack, wakeOn, setWakeOn, clapOn, setClapOn, grain, setGrain, onBurst, elevenVoices, elevenConfigured, elevenDefaultId, elevenDefaultName }) {
   const [person, setPerson] = useState(data.personality);
   const [profile, setProfile] = useState(data.profile);
@@ -2514,6 +2567,7 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
   const [facePin, setFacePin] = useState("");
   const [msg, setMsg] = useState("");
   const [perms, setPerms] = useState(data.permissions);
+  const [memShown, setMemShown] = useState(15);
 
   const memories = (data.memories || []).filter((m) =>
     !memFilter || m.text.toLowerCase().includes(memFilter.toLowerCase())
@@ -2582,9 +2636,8 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
       </div>
       {msg && <p className="notice">{msg}</p>}
 
-      {tab === "aries" && (
-        <section>
-          <h3>Personality</h3>
+      {tab === "aries" && (<>
+        <details className="set-group"><summary>Personality</summary>
           <label>Voice
             <select value={person.voice} onChange={(e) => setPerson({ ...person, voice: e.target.value })}>
               {["companion", "mentor", "hype", "calm"].map((v) => <option key={v} value={v}>{v}</option>)}
@@ -2608,7 +2661,8 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
           </label>
           <button onClick={savePerson}>Save personality</button>
           <button onClick={resetSoul}>Reset to default</button>
-          <h3>Profile</h3>
+          </details>
+          <details className="set-group"><summary>Profile</summary>
           <label>Name <input value={profile.name} onChange={(e) => setProfile({ ...profile, name: e.target.value })} /></label>
           <label>Call me <input value={profile.call_name} onChange={(e) => setProfile({ ...profile, call_name: e.target.value })} /></label>
           <label>About me
@@ -2621,7 +2675,8 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
             elevenDefaultId={elevenDefaultId}
             elevenDefaultName={elevenDefaultName}
           />
-          <h3>Talk &amp; search</h3>
+          </details>
+          <details className="set-group"><summary>Talk &amp; search</summary>
           <div className="toggle-row">
             <button className="pill" type="button" aria-pressed={talkBack} onClick={() => setTalkBack((v) => !v)}>
               Talk back
@@ -2638,12 +2693,11 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
           </div>
           <p className="fine">Talk back reads Aries' replies aloud. Wake phrase listens for “Hey Aries”; clap twice also wakes Aries. Web search is on — Aries checks live info for each answer. Turn it off to answer from what it already knows.</p>
           <VoiceSelfTest elevenConfigured={elevenConfigured} elevenDefaultName={elevenDefaultName} />
-        </section>
-      )}
+        </details>
+      </>)}
 
-      {tab === "memory" && (
-        <section>
-          <h3>Memory vault</h3>
+      {tab === "memory" && (<>
+        <details className="set-group"><summary>Memory vault</summary>
           <input value={memFilter} onChange={(e) => setMemFilter(e.target.value)} placeholder="Filter memories…" />
           <div className="mem-add">
             <input value={memText} onChange={(e) => setMemText(e.target.value)} placeholder="Teach Aries something…" />
@@ -2666,7 +2720,7 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
             }} />
           </div>
           <ul className="mem-list">
-            {memories.map((m) => (
+            {memories.slice(0, memShown).map((m) => (
               <li key={m.id} className={m.pending ? "pending" : ""}>
                 <span>{m.pending ? "⏳ Awaiting approval — " : ""}{m.pinned ? "📌 " : ""}{m.text}</span>
                 <span className="mem-actions">
@@ -2677,8 +2731,14 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
               </li>
             ))}
           </ul>
+          {memories.length > memShown && (
+            <button className="pill" onClick={() => setMemShown((n) => n + 25)}>
+              Show more memories ({memories.length - memShown} hidden)
+            </button>
+          )}
           {memories.length === 0 && <p>No memories yet. Aries learns from your chats on its own — or teach it something above.</p>}
-          <h3>About you — from Aries' memory file</h3>
+          </details>
+          <details className="set-group"><summary>About you — from Aries' memory file</summary>
           <p className="fine">Your own file, kept by Aries from what it learns about you in chat. Only you can see it.</p>
           {data.memory_file ? (
             <div className="memory-file">{data.memory_file}</div>
@@ -2696,20 +2756,9 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
               Download my memory file
             </button>
           )}
-          <h3>Full history</h3>
-          <button onClick={async () => { if (confirm("Clear all chat history?")) { await api.clearChat(true); onClose(); } }}>
-            Clear chat history
-          </button>
-          <div className="history">
-            {(data.messages || []).map((m) => (
-              <div key={m.id} className={`hist-msg ${m.role}`}>
-                <strong>{m.role === "user" ? "You" : "Aries"}:</strong> {m.content}
-                {m.sources?.length > 0 && <Sources sources={m.sources} />}
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
+          <HistoryList messages={data.messages || []} onClear={async () => { if (confirm("Clear all chat history?")) { await api.clearChat(true); onClose(); } }} />
+        </details>
+      </>)}
 
       {tab === "study" && <StudySection />}
 
@@ -2717,16 +2766,14 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
 
       {tab === "more" && (
         <>
-        <section>
-          <h3>Account</h3>
+        <details className="set-group"><summary>Account</summary>
           <p>Signed in as <strong>{user?.username}</strong>. Your chats, memories and tasks are yours alone.</p>
           <button onClick={onLogout}>Log out</button>
-        </section>
+        </details>
         <ReportIssue />
         {user?.role === "admin" && <ReportsInbox />}
         {user?.role === "admin" && <AdminPanel />}
-        <section>
-          <h3>Veil</h3>
+        <details className="set-group"><summary>Veil</summary>
           <p className="fine">The veil is the dithered grain over the mountains. Tap the veil itself for a burst, or use these.</p>
           <div className="grain-group" role="group" aria-label="Veil grain">
             <button className="pill" type="button" aria-pressed={grain === "fine"} onClick={() => setGrain("fine")}>
@@ -2739,9 +2786,8 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
           <button className="pill" type="button" onClick={onBurst}>
             Release a burst
           </button>
-        </section>
-        <section>
-          <h3>Tasks &amp; reminders</h3>
+        </details>
+        <details className="set-group"><summary>Tasks &amp; reminders</summary>
           <div className="task-add">
             <input value={taskTitle} onChange={(e) => setTaskTitle(e.target.value)} placeholder="New task…" />
             <input type="datetime-local" value={taskDue} onChange={(e) => setTaskDue(e.target.value)} />
@@ -2759,10 +2805,9 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
             ))}
           </ul>
           <p className="fine">Tip: in chat, say “remind me to call Mum tomorrow at 9am” and Aries saves it.</p>
-        </section>
+        </details>
 
-        <section>
-          <h3>Permissions</h3>
+        <details className="set-group"><summary>Permissions</summary>
           <p className="fine">Aries asks before anything sensitive. Setting something to “Never” blocks it completely.</p>
           {Object.entries(perms).map(([cap, setting]) => (
             <label key={cap}>{PERM_LABELS[cap] || cap}
@@ -2780,10 +2825,9 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
               </select>
             </label>
           ))}
-        </section>
+        </details>
 
-        <section>
-          <h3>Face login</h3>
+        <details className="set-group"><summary>Face ID &amp; Voice ID</summary>
           <p>Status: {data.face?.enrolled ? "Enrolled" : "Not enrolled"}</p>
           <input type="file" accept="image/*" onChange={(e) => setFaceFile(e.target.files[0])} />
           <input type="password" value={facePin} onChange={(e) => setFacePin(e.target.value)} placeholder="Unlock PIN (optional)" />
@@ -2791,19 +2835,17 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
           <BiometricPanel data={data} name={profile.name} pin={facePin} onMsg={setMsg} />
           {data.face?.enrolled && <button onClick={() => { if (confirm("Remove face enrollment?")) api.removeFace().then(onClose); }}>Remove enrollment</button>}
           <p className="fine">Face login is a convenience lock, not high security. Set a PIN as a backup way to unlock.</p>
-        </section>
+        </details>
 
-        <section>
-          <h3>Screenshot</h3>
+        <details className="set-group"><summary>Screenshot</summary>
           <p className="fine">Aries asks permission before reading any image.</p>
           <input type="file" accept="image/*" onChange={(e) => setShotFile(e.target.files[0])} />
           <input value={shotQ} onChange={(e) => setShotQ(e.target.value)} placeholder="Ask about the image (optional)" />
           <button onClick={describeShot}>Describe this image</button>
           {shotDesc && <div className="shot-desc"><p>{shotDesc}</p></div>}
-        </section>
+        </details>
 
-        <section>
-          <h3>Desktop app &amp; installer</h3>
+        <details className="set-group"><summary>PC app &amp; transfer</summary>
           <p>The desktop app is the same Aries, installed on your PC. It fills
             the full screen when activated, is freely resizable, and tapping
             the bot drops it into mini mode floating bottom-right, just
@@ -2814,7 +2856,7 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
             to Epsilon and Kelfy only — never commercial.</p>
           <a className="download-btn" href="https://github.com/Epsilon-Odinson/Aries/releases/download/v0.9.0-desktop/Aries-Setup.exe">Download for Windows (Installer)</a>
           <p style={{ marginTop: "8px" }}>The installer sets up Aries, offers a desktop shortcut and a taskbar pin. Prefer the portable single file instead? Get <a href="https://github.com/Epsilon-Odinson/Aries/releases/download/v0.9.0-desktop/Aries.exe">Aries.exe</a>.</p>
-        </section>
+        </details>
 
         {isDesktop && <DesktopSection />}
         </>

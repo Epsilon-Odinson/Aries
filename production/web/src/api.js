@@ -28,15 +28,14 @@ const CLOUD_BASE = DESK ? DESK.cloudApi : import.meta.env.VITE_API_URL || "";
 const ENGINE_KEY = "ariesEngine";
 
 export function getEngine() {
-  if (!DESK) return "cloud";
+  if (!DESK) return "local"; // PC app only — no website engine
   try {
     const e = window.localStorage.getItem(ENGINE_KEY);
-    if (e === "cloud" || e === "local") return e;
+    if (e === "local") return e;
   } catch { /* ignore */ }
-  // No preference stored: cloud, even when the local service is up.
-  // A stored preference is always respected (see the check above),
-  // so existing users who already picked This PC keep it.
-  return "cloud";
+  // PC app only (2026-12-17): default is this PC. A stored cloud
+  // preference from the old website era is ignored on purpose.
+  return "local";
 }
 export function setEngine(mode) {
   try {
@@ -188,8 +187,10 @@ export const api = {
   health: () => call("/api/health"),
   // Accounts. register/login return {token, user}; the caller stores
   // the token with setToken(). me() 401s when the token is dead.
-  register: (username, password) =>
-    call("/api/auth/register", { method: "POST", body: JSON.stringify({ username, password }) }),
+  register: (username, password, transfer_code = "") =>
+    call("/api/auth/register", { method: "POST", body: JSON.stringify({ username, password, transfer_code }) }),
+  // Horus — God's Eye View public OSINT feeds (any account).
+  horusFeeds: () => call("/api/horus/feeds"),
   login: (username, password) =>
     call("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
   logout: () => call("/api/auth/logout", { method: "POST", body: JSON.stringify({}) }),

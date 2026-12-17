@@ -43,16 +43,131 @@ export async function captureVoice(seconds=3.5) {
   } finally { stream.getTracks().forEach(t=>t.stop()); await ctx.close(); }
 }
 
+// Face ID-style enrollment: live camera preview inside an oval
+// guide, guided head movements, one capture per step, progress
+// ring — like setting up Face ID on a phone. Then a live test.
+const FACE_STEPS = [
+  "Look straight at the camera",
+  "Turn your head slowly to the left",
+  "Turn your head slowly to the right",
+  "Tilt your head up a little",
+  "Tilt your head down a little",
+  "Look straight again — hold still",
+];
+const VOICE_PHRASES = [
+  "Aries, this is me, ready to cook",
+  "Switch to Horus, open the eye",
+  "Aries active, I am the Supreme",
+];
+
 export function BiometricPanel({data,name,pin,onMsg}) {
+  const [mode,setMode]=useState(""); // "", "face", "voice"
+  const [step,setStep]=useState(0);
   const [busy,setBusy]=useState("");
-  async function run(kind,fn){setBusy(kind);try{onMsg(await fn());}catch(e){onMsg(e.message);}setBusy("");}
-  return <div className="biometric-panel">
-    <p className="fine">Camera face: 6 live frames, slight movement. Voiceprint: say “Aries, this is me, ready to cook” for 3 seconds. Private to your account; PIN remains backup.</p>
+  const videoRef=useRef(null);
+  const streamRef=useRef(null);
+  const framesRef=useRef([]);
+  const samplesRef=useRef([]);
+
+  function stopCamera(){
+    streamRef.current?.getTracks().forEach(t=>t.stop());
+    streamRef.current=null;
+  }
+  useEffect(()=>stopCamera,[]);
+
+  async function startFace(){
+    setMode("face"); setStep(0); framesRef.current=[];
+    try{
+      const stream=await navigator.mediaDevices.getUserMedia(
+        {video:{facingMode:"user",width:640,height:480},audio:false});
+      streamRef.current=stream;
+      await sleep(60);
+      if(videoRef.current){ videoRef.current.srcObject=stream; await videoRef.current.play(); }
+    }catch(e){ setMode(""); onMsg(`Camera blocked: ${e.message}. Allow camera for Aries, then try again.`); }
+  }
+  async function captureStep(){
+    const video=videoRef.current; if(!video) return;
+    setBusy("face");
+    const canvas=document.createElement("canvas"); canvas.width=640; canvas.height=480;
+    canvas.getContext("2d").drawImage(video,0,0,640,480);
+    framesRef.current.push(await new Promise(r=>canvas.toBlob(r,"image/jpeg",0.88)));
+    const next=step+1;
+    if(next<FACE_STEPS.length){ setStep(next); setBusy(""); return; }
+    try{
+      const r=await api.enrollFaceFrames(framesRef.current,name,pin);
+      onMsg(`Face ID set from ${r.samples} live angles. Now test it below.`);
+      setMode(""); stopCamera();
+    }catch(e){ onMsg(e.message); setStep(0); framesRef.current=[]; }
+    setBusy("");
+  }
+  async function testFace(){
+    setBusy("ftest");
+    try{
+      const r=await api.verifyFaceFrames(await captureFaceFrames(4));
+      onMsg(r.match?`Face recognised (${r.score}). Welcome back.`:`Face did not match (${r.score}). PIN still works.`);
+    }catch(e){ onMsg(e.message); }
+    setBusy("");
+  }
+  async function startVoice(){
+    setMode("voice"); setStep(0); samplesRef.current=[];
+  }
+  async function capturePhrase(){
+    setBusy("voice");
+    try{
+      samplesRef.current.push(await captureVoice(3.2));
+      const next=step+1;
+      if(next<VOICE_PHRASES.length){ setStep(next); setBusy(""); return; }
+      await api.enrollVoiceprint(samplesRef.current);
+      onMsg("Voice ID set from 3 phrases. Now test it below.");
+      setMode("");
+    }catch(e){ onMsg(e.message); setStep(0); samplesRef.current=[]; }
+    setBusy("");
+  }
+  async function testVoice(){
+    setBusy("vtest");
+    try{
+      const r=await api.verifyVoiceprint(await captureVoice());
+      onMsg(r.match?`Voice recognised (${r.score}).`:`Voice did not match (${r.score}).`);
+    }catch(e){ onMsg(e.message); }
+    setBusy("");
+  }
+
+  if(mode==="face") return <div className="biometric-panel faceid">
+    <p className="faceid-step">Face ID — step {step+1} of {FACE_STEPS.length}</p>
+    <div className="faceid-oval">
+      <video ref={videoRef} muted playsInline />
+      <div className="faceid-ring" style={{background:
+        `conic-gradient(var(--purple-soft) ${(step/FACE_STEPS.length)*360}deg, transparent 0deg)`}} />
+    </div>
+    <p className="fine">{FACE_STEPS[step]}. Keep your face inside the oval, good light.</p>
     <div className="toggle-row">
-      <button disabled={!!busy} onClick={()=>run("face",async()=>{const r=await api.enrollFaceFrames(await captureFaceFrames(),name,pin);return `Face enrolled from ${r.samples} live frames.`;})}>{busy==="face"?"Scanning face…":"Enroll face by camera"}</button>
-      <button disabled={!!busy} onClick={()=>run("voice",async()=>{await api.enrollVoiceprint([await captureVoice()]);return "Voiceprint enrolled.";})}>{busy==="voice"?"Listening…":"Enroll my voice"}</button>
-      <button disabled={!!busy} onClick={()=>run("vtest",async()=>{const r=await api.verifyVoiceprint(await captureVoice());return r.match?`Voice recognised (${r.score}).`:`Voice did not match (${r.score}).`;})}>Test voice recognition</button>
-      {data.face?.voiceprint_enrolled && <button disabled={!!busy} onClick={()=>run("vdel",async()=>{await api.removeVoiceprint();return "Voiceprint removed.";})}>Remove voiceprint</button>}
+      <button disabled={!!busy} onClick={captureStep}>{busy?"Capturing…":"Capture this angle"}</button>
+      <button onClick={()=>{setMode("");stopCamera();}}>Cancel</button>
+    </div>
+  </div>;
+
+  if(mode==="voice") return <div className="biometric-panel faceid">
+    <p className="faceid-step">Voice ID — phrase {step+1} of {VOICE_PHRASES.length}</p>
+    <p className="faceid-phrase">“{VOICE_PHRASES[step]}”</p>
+    <div className="faceid-progress"><span style={{width:`${(step/VOICE_PHRASES.length)*100}%`}} /></div>
+    <p className="fine">Tap, then say the phrase in your normal voice.</p>
+    <div className="toggle-row">
+      <button disabled={!!busy} onClick={capturePhrase}>{busy?"Listening…":"Say it now"}</button>
+      <button onClick={()=>setMode("")}>Cancel</button>
+    </div>
+  </div>;
+
+  return <div className="biometric-panel">
+    <p className="fine">
+      Face ID {data.face?.enrolled?"is set":"not set"} · Voice ID {data.face?.voiceprint_enrolled?"is set":"not set"}.
+      Private to your account on this PC; PIN remains backup.
+    </p>
+    <div className="toggle-row">
+      <button disabled={!!busy} onClick={startFace}>{data.face?.enrolled?"Redo Face ID":"Set up Face ID"}</button>
+      {data.face?.enrolled && <button disabled={!!busy} onClick={testFace}>{busy==="ftest"?"Scanning…":"Test Face ID"}</button>}
+      <button disabled={!!busy} onClick={startVoice}>{data.face?.voiceprint_enrolled?"Redo Voice ID":"Set up Voice ID"}</button>
+      {data.face?.voiceprint_enrolled && <button disabled={!!busy} onClick={testVoice}>{busy==="vtest"?"Listening…":"Test Voice ID"}</button>}
+      {data.face?.voiceprint_enrolled && <button disabled={!!busy} onClick={async()=>{await api.removeVoiceprint();onMsg("Voice ID removed.");}}>Remove Voice ID</button>}
     </div>
   </div>;
 }

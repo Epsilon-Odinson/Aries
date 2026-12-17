@@ -4,6 +4,7 @@ from __future__ import annotations
 import os, sys, tempfile
 TMP = tempfile.mkdtemp(prefix="aries-supreme-")
 os.environ["DATABASE_URL"] = f"sqlite:///{TMP}/t.db"
+os.environ["ARIES_ALLOW_REGISTER"]="1"  # test instance: transfer gate tested separately
 os.environ["MEMORY_FILES_DIR"] = os.path.join(TMP, "mf")
 os.chdir(TMP)
 sys.path.insert(0, "/home/hatch/workspace/aries-prod-staging/production/server")
@@ -73,6 +74,6 @@ check("chat briefing deterministic", "Secretary briefing" in r["reply"])
 r = c.get("/api/skills", headers=H).json()
 check("skills registry free", len(r["skills"]) >= 15 and all(s["free"] for s in r["skills"])
       and "sync_memory" in r["capabilities"])
-check("health 0.7.0", c.get("/api/health").json()["version"] == "0.7.0")
+check("health 0.8.0", c.get("/api/health").json()["version"] == "0.8.0")
 print("FAILURES:", fails or "none")
 sys.exit(1 if fails else 0)

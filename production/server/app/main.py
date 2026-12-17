@@ -1,8 +1,13 @@
 """Aries production backend — FastAPI.
 
-Single service: serves the JSON API under /api and the built Vite
-frontend as static files, so Render runs one web service and there
-is no CORS problem in production.
+Aries is a PC app only (2026-12-17) — there is no Aries website.
+This backend runs inside the desktop app on the owner's PC (and,
+for Epsilon's own sync, on his private server). A browser hitting
+it sees only a plain "PC app only" page; the app itself lives on
+the PC. It is transferable only by Epsilon: a new account needs
+his transfer code (ARIES_TRANSFER_CODE) unless registration is
+explicitly opened on that PC. Each person gets their own account
+and only their own data; Epsilon's account is his alone.
 
 Security rules (from the product decisions):
 - The NVIDIA API key lives ONLY in the NVIDIA_API_KEY env var on the
@@ -44,6 +49,7 @@ from sqlalchemy.orm import Session
 from . import auth as auth_mod
 from . import connections as conn_mod
 from . import face as face_mod
+from . import horus as horus_mod
 from . import speaker as speaker_mod
 from . import secretary as secretary_mod
 from . import skills as skills_mod
@@ -93,7 +99,7 @@ from .permissions import (
 from .personality import build_system_prompt, strip_greeting_prefix
 from .search import search_web
 
-app = FastAPI(title="Aries", version="0.6.0")
+app = FastAPI(title="Aries", version="0.8.0")
 
 # Local dev only: the Vite dev server runs on :5173. In production the
 # backend serves the built frontend itself, so no CORS is needed.
@@ -150,7 +156,7 @@ def health():
     return {
         "ok": True,
         "service": "aries",
-        "version": "0.7.0",
+        "version": "0.8.0",
         "key_configured": bool(os.getenv("NVIDIA_API_KEY")),
         "vision_configured": bool(os.getenv("VISION_MODEL")),
         "elevenlabs_configured": voice_mod.configured(),
@@ -170,13 +176,26 @@ def health():
 
 class AuthIn(BaseModel):
     username: str
+    transfer_code: str = ""
     password: str
 
 
 @app.post("/api/auth/register")
 def register(body: AuthIn, db: Session = Depends(get_db)):
-    # NOTE: no auth dependency here on purpose — this is how the
-    # first account (and every later one) is created.
+    # Transfer gate (2026-12-17): Aries is a PC app transferred only
+    # by Epsilon. The FIRST account on a fresh PC can always be
+    # created (that is the person Epsilon gave it to setting up
+    # their own Aries). After that, a new account needs Epsilon's
+    # transfer code, unless ARIES_ALLOW_REGISTER=1 on that PC.
+    # Existing accounts are never affected — login is untouched, and
+    # nobody can get into Epsilon's account without his password.
+    import secrets as _secrets
+    existing = db.query(User).count()
+    code = os.getenv("ARIES_TRANSFER_CODE", "").strip()
+    if existing and os.getenv("ARIES_ALLOW_REGISTER", "") != "1":
+        if not code or not _secrets.compare_digest(body.transfer_code.strip(), code):
+            raise HTTPException(403, "New accounts need Epsilon's transfer code. "
+                                     "Aries is transferred by Epsilon only.")
     try:
         user = auth_mod.create_user(db, body.username, body.password)
     except ValueError as exc:
@@ -766,6 +785,14 @@ def secretary_briefing(db: Session = Depends(get_db),
 def skills_registry(user_key: str = Depends(current_key)):
     return {"skills": secretary_mod.SKILLS_REGISTRY,
             "capabilities": list(CAPABILITIES)}
+
+
+@app.get("/api/horus/feeds")
+def horus_feeds(layers: str = Query("quakes,aircraft,iss"),
+                user_key: str = Depends(current_key)):
+    # Horus (God's Eye View): public OSINT globe. Any signed-in
+    # account can use it. Public data only — see horus.py.
+    return horus_mod.feeds([l.strip() for l in layers.split(",") if l.strip()])
 
 
 # ---------------------------------------------------------------- study in chat

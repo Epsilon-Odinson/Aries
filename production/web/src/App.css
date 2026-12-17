@@ -807,3 +807,42 @@ body.desktop-mini .face-btn { cursor: pointer; -webkit-app-region: no-drag; }
 .status{font-family:ui-monospace,monospace;letter-spacing:.2em}
 .biometric-panel{margin-top:12px;padding:12px;border:1px solid rgba(53,224,255,.35);background:rgba(5,15,35,.45)}
 @media (prefers-reduced-motion:reduce){.decode-text,.type-caret{animation:none}}
+
+/* Horus — God's Eye View (0.8.0). Separate mode; main Aries UI unchanged. */
+.horus-btn{position:fixed;top:1rem;right:4.2rem;z-index:6;width:2.6rem;height:2.6rem;border-radius:50%;background:rgba(19,3,30,.58);color:#7dd7ff;border:1px solid rgba(125,215,255,.4);font-size:1.15rem;cursor:pointer}
+.horus-btn:hover{border-color:#7dd7ff;box-shadow:0 0 16px rgba(125,215,255,.35)}
+body.desktop-mini .horus-btn{display:none}
+.horus{position:fixed;inset:0;z-index:40;background:radial-gradient(circle at 50% 45%,#0a1428,#02040a 75%);color:#e8f4ff;overflow:hidden;font-family:ui-monospace,Menlo,monospace}
+.horus-globe{position:absolute;inset:0;width:100%;height:100%;cursor:grab;touch-action:none}
+.horus-globe:active{cursor:grabbing}
+.horus-head{position:absolute;top:0;left:0;right:0;display:flex;justify-content:space-between;align-items:flex-start;padding:16px 20px;pointer-events:none}
+.horus-head h2{margin:0;letter-spacing:.35em;color:#7dd7ff;text-shadow:0 0 18px rgba(125,215,255,.7)}
+.horus-head p{margin:4px 0 0;font-size:11px;letter-spacing:.18em;color:rgba(232,244,255,.65)}
+.horus-head button{pointer-events:auto}
+.horus-layers{position:absolute;left:20px;top:110px;display:flex;flex-direction:column;gap:8px}
+.horus-layers .pill,.horus-search .pill,.horus-card .pill,.horus-head .pill{background:rgba(5,15,35,.72);color:#e8f4ff;border:1px solid rgba(125,215,255,.35);border-radius:999px;padding:7px 13px;cursor:pointer;text-align:left}
+.horus-layers .pill[aria-pressed="false"]{opacity:.45}
+.horus-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px}
+.horus-search{position:absolute;left:50%;bottom:52px;transform:translateX(-50%);display:flex;gap:8px;width:min(560px,92vw)}
+.horus-search input{flex:1;background:rgba(5,15,35,.8);border:1px solid rgba(125,215,255,.4);color:#e8f4ff;border-radius:999px;padding:10px 16px}
+.horus-card{position:absolute;right:20px;bottom:110px;display:flex;flex-direction:column;gap:5px;max-width:300px;padding:14px 16px;background:rgba(5,15,35,.85);border:1px solid rgba(125,215,255,.45);clip-path:polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px)}
+.horus-card span{font-size:12px;color:rgba(232,244,255,.75)}
+.horus-foot{position:absolute;left:0;right:0;bottom:14px;text-align:center;font-size:11px;letter-spacing:.08em;color:rgba(232,244,255,.6);padding:0 16px}
+
+/* Settings declutter (0.8.0): collapsed groups, one open at a time by hand */
+.set-group{border:1px solid var(--hairline);border-radius:12px;padding:4px 14px;margin:10px 0;background:rgba(19,3,30,.35)}
+.set-group>summary{cursor:pointer;padding:10px 2px;font-weight:700;letter-spacing:.04em;list-style:none}
+.set-group>summary::after{content:"▸";float:right;color:var(--purple-soft)}
+.set-group[open]>summary::after{content:"▾"}
+.set-group label{display:block;margin:.75rem 0}
+.hist-msg{border-bottom:1px solid var(--hairline);padding:8px 2px}
+
+/* Face ID / Voice ID setup (0.8.0) */
+.faceid{text-align:center}
+.faceid-step{font-weight:700;letter-spacing:.08em}
+.faceid-oval{position:relative;width:220px;height:280px;margin:12px auto;border-radius:50%;overflow:hidden;border:2px solid rgba(53,224,255,.6);box-shadow:0 0 26px rgba(53,224,255,.25)}
+.faceid-oval video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.faceid-ring{position:absolute;inset:0;border-radius:50%;pointer-events:none;opacity:.35;-webkit-mask:radial-gradient(circle,transparent 62%,black 63%);mask:radial-gradient(circle,transparent 62%,black 63%)}
+.faceid-phrase{font-size:1.25rem;font-style:italic}
+.faceid-progress{height:6px;border-radius:3px;background:rgba(246,236,217,.15);overflow:hidden;margin:10px 0}
+.faceid-progress span{display:block;height:100%;background:var(--purple-soft);transition:width .3s}
