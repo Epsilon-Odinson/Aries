@@ -46,11 +46,13 @@ from pathlib import Path
 
 from fastapi import APIRouter, Request
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 
 # Where the desktop-only settings live (PC-control toggle). The
 # installed app dir may be read-only, so this is in the user's home.
-_LOCAL_STATE = Path.home() / ".aries" / "local.json"
+def _local_state_path() -> Path:
+    from aries.local_backend import aries_home
+    return aries_home() / "local.json"
 
 _GREETING_STRIP = re.compile(
     r"^\s*[\"'*\u201c\u201d]*\s*aries[\s,]+active[\s.]*"
@@ -72,15 +74,16 @@ def _strip_greeting(reply: str) -> str:
 
 def _load_state() -> dict:
     try:
-        return json.loads(_LOCAL_STATE.read_text(encoding="utf-8"))
+        return json.loads(_local_state_path().read_text(encoding="utf-8"))
     except Exception:
         return {}
 
 
 def _save_state(state: dict) -> None:
     try:
-        _LOCAL_STATE.parent.mkdir(parents=True, exist_ok=True)
-        _LOCAL_STATE.write_text(json.dumps(state), encoding="utf-8")
+        path = _local_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state), encoding="utf-8")
     except Exception:
         pass
 
@@ -143,7 +146,8 @@ def _set_pc_enabled(enabled: bool) -> None:
 def _health() -> dict:
     from aries.config import elevenlabs_key_source, key_source
 
-    db_path = Path.home() / ".aries" / "aries.db"
+    from aries.local_backend import aries_home, is_portable
+    db_path = aries_home() / "aries.db"
     return {
         "ok": True,
         "version": __version__,
@@ -153,6 +157,7 @@ def _health() -> dict:
         "elevenlabs_configured": elevenlabs_key_source() is not None,
         "db": "sqlite",
         "db_path": _display_home(db_path),
+        "portable": is_portable(),
     }
 
 

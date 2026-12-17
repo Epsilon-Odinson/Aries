@@ -1,0 +1,4 @@
+Aries portable marker. Keep this file in the Aries folder (on the SSD).
+While it exists, Aries keeps ALL data in the AriesData folder beside it
+instead of ~/.aries on the PC. Delete this file to go back to installed
+mode. See PORTABLE.md. Private to Epsilon — never commercial.

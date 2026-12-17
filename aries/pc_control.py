@@ -148,7 +148,11 @@ class PcControlError(RuntimeError):
 
 import datetime as _dt
 
-ARIES_HOME = Path(os.getenv("ARIES_HOME", str(Path.home() / ".aries")))
+try:  # portable-aware home (SSD AriesData when marker/env says so)
+    from aries.local_backend import aries_home as _aries_home
+    ARIES_HOME = _aries_home()
+except Exception:
+    ARIES_HOME = Path(os.getenv("ARIES_HOME", str(Path.home() / ".aries")))
 KILL_SWITCH_FILE = ARIES_HOME / "PC-CONTROL-OFF"
 AUDIT_LOG_FILE = ARIES_HOME / "pc-audit.jsonl"
 POLICY_FILE = ARIES_HOME / "pc-policy.json"

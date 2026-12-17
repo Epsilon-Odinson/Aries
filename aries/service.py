@@ -1,4 +1,4 @@
-"""Local service for the Aries desktop shell (0.8.0).
+"""Local service for the Aries desktop shell (0.10.0).
 
 The Electron shell renders the SAME React code as the web, bundled
 locally. This service is the desktop's own backend: it runs the full
@@ -46,7 +46,7 @@ import traceback
 import urllib.error
 import urllib.request
 
-__version__ = "0.8.0"
+__version__ = "0.10.0"
 
 # Startup budget: uvicorn is fast, but a cold machine or a slow
 # first import can take a few seconds. The shell waits up to 30 s.
