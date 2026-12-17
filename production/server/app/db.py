@@ -111,6 +111,34 @@ class Memory(Base):
     pinned = Column(Boolean, default=False)
     pending = Column(Boolean, default=False)  # learned in chat, awaiting approval
     created_at = Column(DateTime, default=datetime.utcnow)
+    # Supreme sync (Muse <-> Aries): stable id + version + tombstone.
+    # uid is content-derived on first sync for legacy rows.
+    uid = Column(String(64), index=True, nullable=True)
+    version = Column(Integer, default=1)
+    origin = Column(String(32), default="aries")  # aries | muse | import
+    updated_at = Column(DateTime, default=datetime.utcnow)
+    deleted = Column(Boolean, default=False)  # tombstone, syncs deletes
+
+
+class KnowledgeChunk(Base):
+    """Private knowledge equip (survival-kit / master-plan docs).
+
+    Chunked text imported into ONE account only. Never in the repo,
+    never shared across accounts (Benedict rule). Chat recalls the
+    best-matching chunks and labels them as the user's own knowledge.
+    """
+
+    __tablename__ = "knowledge_chunks"
+    id = Column(Integer, primary_key=True)
+    user_key = Column(String(64), nullable=False, index=True)
+    source = Column(String(256), default="")  # doc title, not a path
+    category = Column(String(64), default="general")
+    text = Column(Text, nullable=False)
+    uid = Column(String(64), index=True, nullable=True)
+    version = Column(Integer, default=1)
+    origin = Column(String(32), default="import")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)
 
 
 class Message(Base):
@@ -454,10 +482,29 @@ def _ensure_oauth_state_columns() -> None:
             conn.execute(text(f"ALTER TABLE oauth_states {stmt}"))
 
 
+def _ensure_memory_sync_columns() -> None:
+    """Add Supreme-sync columns to a pre-existing memories table."""
+    from sqlalchemy import inspect, text
+
+    columns = {c["name"] for c in inspect(engine).get_columns("memories")}
+    wanted = {
+        "uid": "VARCHAR(64)", "version": "INTEGER",
+        "origin": "VARCHAR(32)", "updated_at": "TIMESTAMP",
+        "deleted": "BOOLEAN",
+    }
+    missing = [f"ADD COLUMN {k} {v}" for k, v in wanted.items() if k not in columns]
+    if not missing:
+        return
+    with engine.begin() as conn:
+        for stmt in missing:
+            conn.execute(text(f"ALTER TABLE memories {stmt}"))
+
+
 def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     _ensure_personality_soul_column()
     _ensure_oauth_state_columns()
+    _ensure_memory_sync_columns()
 
 
 def get_db():

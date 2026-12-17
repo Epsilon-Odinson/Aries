@@ -25,6 +25,9 @@ CAPABILITIES = (
     "clear_chat",
     "screenshot",
     "face_login",
+    "sync_memory",
+    "knowledge_import",
+    "pc_control",
 )
 
 DEFAULTS = {cap: "ask" for cap in CAPABILITIES}

@@ -49,6 +49,7 @@ def render_memory_file(db: Session, user_key: str) -> str:
     memories = (
         db.query(Memory)
         .filter_by(user_key=user_key, pending=False)
+        .filter(Memory.deleted.isnot(True))
         .order_by(Memory.created_at.asc())
         .all()
     )

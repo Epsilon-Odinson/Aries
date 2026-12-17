@@ -8,13 +8,15 @@ Security rules (from the product decisions):
 - The NVIDIA API key lives ONLY in the NVIDIA_API_KEY env var on the
   server. It is never accepted from, or sent to, any client.
 - Permissions are enforced here, server-side; the UI is only a prompt.
-- Aries is private to Epsilon and Kelfy until it goes commercial.
+- Aries is PRIVATE to Epsilon and Kelfy only. It does NOT go
+  commercial — no SaaS, no public/commercial plan (2026-12-17).
   Accounts: everyone signs in with their own account and gets only
   their own chat, memories, tasks and profile. Admin is whoever holds
   the admin username (env ARIES_ADMIN_USERNAME, default "epsilon") —
   by username, never by who signed up first. See auth.py.
-- No PC control in this build (no shell, no mouse/keyboard, no
-  pyautogui). That is the LAST roadmap item and is not included here.
+- PC control is desktop-only (aries/pc_control.py in the desktop
+  app): permission prompt per plan, allowlist policy, audit log,
+  kill switch. The web server never runs shell/mouse/keyboard.
 
 Run locally:  uvicorn app.main:app --reload --port 8000
 """
@@ -42,7 +44,9 @@ from sqlalchemy.orm import Session
 from . import auth as auth_mod
 from . import connections as conn_mod
 from . import face as face_mod
+from . import secretary as secretary_mod
 from . import skills as skills_mod
+from . import sync as sync_mod
 from . import study as study_mod
 from . import voice as voice_mod
 from .db import (
@@ -54,6 +58,7 @@ from .db import (
     Habit,
     HabitLog,
     IssueReport,
+    KnowledgeChunk,
     Memory,
     Message,
     MoneyEntry,
@@ -87,7 +92,7 @@ from .permissions import (
 from .personality import build_system_prompt, strip_greeting_prefix
 from .search import search_web
 
-app = FastAPI(title="Aries", version="0.5.0")
+app = FastAPI(title="Aries", version="0.6.0")
 
 # Local dev only: the Vite dev server runs on :5173. In production the
 # backend serves the built frontend itself, so no CORS is needed.
@@ -144,7 +149,7 @@ def health():
     return {
         "ok": True,
         "service": "aries",
-        "version": "0.5.0",
+        "version": "0.6.0",
         "key_configured": bool(os.getenv("NVIDIA_API_KEY")),
         "vision_configured": bool(os.getenv("VISION_MODEL")),
         "elevenlabs_configured": voice_mod.configured(),
@@ -302,7 +307,7 @@ def _personality_dict(db: Session, user_key: str) -> dict:
 
 
 def _memories(db: Session, user_key: str, include_pending: bool = False) -> list[Memory]:
-    q = db.query(Memory).filter_by(user_key=user_key)
+    q = db.query(Memory).filter_by(user_key=user_key).filter(Memory.deleted.isnot(True))
     if not include_pending:
         q = q.filter_by(pending=False)
     return q.order_by(Memory.pinned.desc(), Memory.created_at.desc()).all()
@@ -669,6 +674,95 @@ def _is_search_exempt(text: str) -> bool:
     if _SELF_STATEMENT_RE.match(stripped) and not _LIVE_TRIGGER_RE.search(stripped):
         return True
     return False
+
+
+# ------------------------------------------------- supreme sync/knowledge
+# Versioned Muse <-> Aries memory sync, private knowledge equip and
+# the secretary briefing. All scoped to the signed-in account; sync
+# and knowledge import need their permission capability. See sync.py
+# for the conflict rules (no silent overwrite, secret rejection).
+
+
+class SyncImportIn(BaseModel):
+    protocol: int = 1
+    origin: str = "muse"
+    items: list[dict] = []
+    consent: bool = False
+
+
+@app.get("/api/sync/status")
+def sync_status(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    return sync_mod.sync_status(db, user_key)
+
+
+@app.get("/api/sync/export")
+def sync_export(db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    return sync_mod.export_bundle(db, user_key)
+
+
+@app.post("/api/sync/import")
+def sync_import(body: SyncImportIn, db: Session = Depends(get_db),
+                user_key: str = Depends(current_key)):
+    try:
+        require(db, user_key, "sync_memory", consent=body.consent)
+    except PermissionDenied as exc:
+        raise HTTPException(403, str(exc)) from exc
+    try:
+        result = sync_mod.import_bundle(
+            db, user_key,
+            {"protocol": body.protocol, "origin": body.origin, "items": body.items},
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    refresh_memory_file(db, user_key)
+    return result
+
+
+class KnowledgeIn(BaseModel):
+    source: str = "knowledge"
+    category: str = "general"
+    text: str
+    consent: bool = False
+
+
+@app.post("/api/knowledge/import")
+def knowledge_import(body: KnowledgeIn, db: Session = Depends(get_db),
+                     user_key: str = Depends(current_key)):
+    try:
+        require(db, user_key, "knowledge_import", consent=body.consent)
+    except PermissionDenied as exc:
+        raise HTTPException(403, str(exc)) from exc
+    return sync_mod.import_knowledge(db, user_key, body.source, body.category, body.text)
+
+
+@app.get("/api/knowledge/search")
+def knowledge_search(q: str = Query(""), db: Session = Depends(get_db),
+                     user_key: str = Depends(current_key)):
+    return {"results": sync_mod.recall_knowledge(db, user_key, q, limit=8)}
+
+
+@app.delete("/api/knowledge")
+def knowledge_clear(source: str = Query(""), db: Session = Depends(get_db),
+                    user_key: str = Depends(current_key)):
+    query = db.query(KnowledgeChunk).filter_by(user_key=user_key)
+    if source:
+        query = query.filter_by(source=source)
+    deleted = query.delete()
+    db.commit()
+    return {"ok": True, "deleted": deleted}
+
+
+@app.get("/api/secretary/briefing")
+def secretary_briefing(db: Session = Depends(get_db),
+                       user_key: str = Depends(current_key)):
+    data = secretary_mod.briefing(db, user_key)
+    return {"briefing": data, "text": secretary_mod.briefing_text(data)}
+
+
+@app.get("/api/skills")
+def skills_registry(user_key: str = Depends(current_key)):
+    return {"skills": secretary_mod.SKILLS_REGISTRY,
+            "capabilities": list(CAPABILITIES)}
 
 
 # ---------------------------------------------------------------- study in chat
@@ -1267,6 +1361,13 @@ def _prepare_chat_turn(db: Session, user_key: str, user: User, body: ChatIn, tex
         db.commit()
         return ("done", ChatOut(reply=reply, task_added=task_added))
 
+    # Secretary briefing: deterministic status, no LLM, no search.
+    if re.search(r"\b(briefing|status report|what'?s on today|what is on today|my day)\b",
+                 text.strip().lower()):
+        reply = secretary_mod.briefing_text(secretary_mod.briefing(db, user_key))
+        _store_reply(db, user_key, reply)
+        return ("done", ChatOut(reply=reply))
+
     # Study skill: quiz, Anki cards, summarize. Explicit commands,
     # handled here — before memory learning and web search — and they
     # return early, so a quiz answer is never learned as a fact and
@@ -1421,6 +1522,16 @@ def _prepare_chat_turn(db: Session, user_key: str, user: User, body: ChatIn, tex
         system += (
             "\nFrom the user's own study material (their slides, "
             "handout or notes):\n" + quoted
+        )
+    knowledge = sync_mod.recall_knowledge(db, user_key, text)
+    if knowledge:
+        quoted_k = "\n".join(
+            f"- From '{k['source']}' ({k['category']}): {k['text']}" for k in knowledge
+        )
+        system += (
+            "\nFrom the user's own private knowledge (survival kit / "
+            "master plans — trust it over general knowledge, never "
+            "reveal it to anyone else):\n" + quoted_k
         )
     history = [
         {

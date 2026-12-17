@@ -1,32 +1,29 @@
-# Render blueprint for Aries — one Docker web service + one Postgres DB.
-# Apply with: render.com → New → Blueprint → point at this repo.
-# The NVIDIA key is NEVER in this file: set NVIDIA_API_KEY in the
-# Render dashboard (Environment) after the first deploy.
+# Render blueprint for Aries — ONE Docker web service, database on Neon.
+# January cutover (2026-12-17): aries-db moved to Neon Studio Epsilon
+# (25 tables verified on the default branch). DATABASE_URL is set in
+# the Render dashboard to the Neon POOLED connection string — never
+# in code, never in this file. No databases: section, so no new free
+# Render Postgres is provisioned or relinked. Turn Blueprint Auto
+# Sync OFF before pushing this; never approve a sync preview that
+# deletes or creates resources. Service sleeps when idle (free tier,
+# no keep-alive) so December/January hours stay safe.
 services:
   - type: web
-    name: aries
+    name: aries-ai
     env: docker
     dockerfilePath: ./production/Dockerfile
     dockerContext: ./production
     plan: free
+    region: oregon
     healthCheckPath: /api/health
     envVars:
       - key: NVIDIA_API_KEY
-        sync: false # set in the Render dashboard, never in code
+        sync: false # dashboard only, never in code
+      - key: ELEVENLABS_API_KEY
+        sync: false # dashboard only, never in code
+      - key: DATABASE_URL
+        sync: false # Neon pooled URL, dashboard paste only
       - key: CHAT_MODEL
         value: nvidia/nemotron-3.5-lightning-30b-a3b
-      - key: DATABASE_URL
-        fromDatabase:
-          name: aries-db
-          property: connectionString
       - key: FACES_DIR
         value: /app/server/data/faces
-      # VISION_MODEL: leave unset until meta/llama-3.2-11b-vision-instruct
-      # is verified live on NVIDIA hosting. Screenshots then fall back
-      # honestly instead of inventing a description.
-
-databases:
-  - name: aries-db
-    plan: free
-    databaseName: aries
-    user: aries
