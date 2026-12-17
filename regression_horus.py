@@ -1,4 +1,4 @@
-"""Horus + PC-only transfer gate regression (0.8.0)."""
+"""Horus + PC-only transfer gate regression (0.9.0)."""
 import os, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "production", "server"))
 os.environ["DATABASE_URL"] = "sqlite:////tmp/aries-horus-test.db"

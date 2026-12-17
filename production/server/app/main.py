@@ -86,7 +86,7 @@ from .db import (
     init_db,
 )
 from .auth import get_current_user, require_admin
-from .llm import AriesLLMError, chat as llm_chat, chat_stream as llm_chat_stream, describe_image
+from .llm import AriesLLMError, chat as llm_chat, chat_stream as llm_chat_stream, describe_image, llm_status, set_llm_config
 from .memory_file import memory_file_path, read_memory_file, refresh_memory_file
 from .memory_learn import learn_from_chat
 from .permissions import (
@@ -99,7 +99,7 @@ from .permissions import (
 from .personality import build_system_prompt, strip_greeting_prefix
 from .search import search_web
 
-app = FastAPI(title="Aries", version="0.8.0")
+app = FastAPI(title="Aries", version="0.9.0")
 
 # Local dev only: the Vite dev server runs on :5173. In production the
 # backend serves the built frontend itself, so no CORS is needed.
@@ -156,13 +156,41 @@ def health():
     return {
         "ok": True,
         "service": "aries",
-        "version": "0.8.0",
+        "version": "0.9.0",
         "key_configured": bool(os.getenv("NVIDIA_API_KEY")),
         "vision_configured": bool(os.getenv("VISION_MODEL")),
         "elevenlabs_configured": voice_mod.configured(),
         "voice_provider": voice_mod.provider(),
         "db": "postgres" if _db_url.startswith(("postgres://", "postgresql://")) else "sqlite",
+        "llm_provider": llm_status(timeout=1)["provider"],
+        "portable": bool(os.getenv("ARIES_PORTABLE")),
     }
+
+
+# ---------------------------------------------------------------- engine
+# Cloud NVIDIA or a local model (Ollama / LM Studio / llama.cpp /
+# custom OpenAI-compatible). Status never returns keys. Changing the
+# engine is admin-only and persists to engine.json in the Aries home
+# (on the portable SSD that travels PC to PC). See PORTABLE.md.
+
+
+@app.get("/api/llm/status")
+def llm_status_route(key: str = Depends(current_key)):
+    return llm_status()
+
+
+class LlmConfigIn(BaseModel):
+    provider: str
+    model: str = ""
+    base_url: str = ""
+
+
+@app.post("/api/llm/config")
+def llm_config_route(body: LlmConfigIn, user: User = Depends(require_admin)):
+    try:
+        return set_llm_config(body.provider, body.model, body.base_url)
+    except AriesLLMError as exc:
+        raise HTTPException(400, str(exc))
 
 
 # ---------------------------------------------------------------- accounts
