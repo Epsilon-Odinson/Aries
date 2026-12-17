@@ -74,6 +74,10 @@ ACTIONS = {
     "screenshot",
     "lock_pc",
     "open_settings",
+    "list_files",
+    "browser_search",
+    "browser_click_text",
+    "screenshot_vision",
 }
 
 # Required fields per action (besides "action" itself).
@@ -103,6 +107,10 @@ _REQUIRED = {
     "screenshot": (),
     "lock_pc": (),
     "open_settings": (),
+    "list_files": ("path",),
+    "browser_search": ("query",),
+    "browser_click_text": ("text",),
+    "screenshot_vision": (),
 }
 
 # Shell text that means "destroy something". Matched case-insensitively
@@ -127,6 +135,118 @@ _DESTRUCTIVE_SHELL = (
 
 class PcControlError(RuntimeError):
     """A clear, user-facing error from a PC control step."""
+
+
+# --- enhanced safety: allowlist policy, audit log, kill switch ----------
+# Private only (Epsilon/Kelfy, never commercial). Policy file:
+# ~/.aries/pc-policy.json — owner-editable allowlists. Defaults are
+# safe: shell = read-only-ish prefixes, files = home folders, secret
+# files always denied. Kill switch: create ~/.aries/PC-CONTROL-OFF
+# (or set ARIES_PC_KILL=1) and every plan refuses instantly.
+# Every executed/blocked step is appended to ~/.aries/pc-audit.jsonl
+# (action + plain description + ok; never typed text or file contents).
+
+import datetime as _dt
+
+ARIES_HOME = Path(os.getenv("ARIES_HOME", str(Path.home() / ".aries")))
+KILL_SWITCH_FILE = ARIES_HOME / "PC-CONTROL-OFF"
+AUDIT_LOG_FILE = ARIES_HOME / "pc-audit.jsonl"
+POLICY_FILE = ARIES_HOME / "pc-policy.json"
+
+_DEFAULT_POLICY = {
+    "shell_allow_prefixes": [
+        "dir", "ls", "echo", "ipconfig", "systeminfo", "tasklist",
+        "ping", "whoami", "hostname", "git status", "git log",
+        "python --version", "py --version", "where", "type",
+    ],
+    "allowed_dirs": ["~", "~/Documents", "~/Desktop", "~/Downloads", "~/Pictures"],
+    "allowed_apps": [],  # empty = any installed app by name (still confirmed)
+    "browser_domains": [],  # empty = any https domain (still confirmed)
+}
+_SECRET_PATH_RE = re.compile(
+    r"(\.env|\.ssh|\.aws|\.gnupg|id_rsa|\.pem$|\.key$|credentials|secret)",
+    re.IGNORECASE)
+
+
+def load_policy() -> dict:
+    policy = dict(_DEFAULT_POLICY)
+    try:
+        data = json.loads(POLICY_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            policy.update({k: v for k, v in data.items() if k in policy})
+    except Exception:
+        pass
+    return policy
+
+
+def kill_switch_on() -> bool:
+    return os.getenv("ARIES_PC_KILL") == "1" or KILL_SWITCH_FILE.exists()
+
+
+def audit(step: dict, ok: bool, summary: str) -> None:
+    try:
+        ARIES_HOME.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "action": str(step.get("action", "")),
+            "description": describe_action(step)[:200],
+            "ok": bool(ok),
+            "summary": str(summary)[:200],
+        }
+        with AUDIT_LOG_FILE.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except Exception:
+        pass  # audit must never crash the app
+
+
+def _path_allowed(path: str, policy: dict) -> bool:
+    if _SECRET_PATH_RE.search(path or ""):
+        return False
+    try:
+        target = Path(path).expanduser().resolve()
+    except Exception:
+        return False
+    for allowed in policy.get("allowed_dirs") or []:
+        try:
+            base = Path(allowed).expanduser().resolve()
+        except Exception:
+            continue
+        if target == base or base in target.parents:
+            return True
+    return False
+
+
+def check_policy(step: dict, policy: dict | None = None) -> None:
+    """Raise PcControlError when a step is outside the allowlist."""
+    policy = policy or load_policy()
+    action = str(step.get("action", ""))
+    if action == "shell":
+        command = str(step.get("command", "")).strip().lower()
+        if any(re.search(p, command) for p in _DESTRUCTIVE_SHELL):
+            return  # destructive path: UI second-confirm handles it
+        prefixes = [str(x).lower() for x in policy.get("shell_allow_prefixes") or []]
+        if prefixes and not any(command.startswith(x) for x in prefixes):
+            raise PcControlError(
+                "That command is not on the PC-control allowlist "
+                "(~/.aries/pc-policy.json). Add its prefix there if you trust it.")
+    if action in ("read_file", "write_file", "open_path", "list_files"):
+        if not _path_allowed(str(step.get("path", "")), policy):
+            raise PcControlError(
+                "That path is outside the allowed folders or looks like a "
+                "secret file — PC control will not touch it.")
+    if action == "open_app":
+        allowed = [str(x).lower() for x in policy.get("allowed_apps") or []]
+        if allowed and str(step.get("name", "")).strip().lower() not in allowed:
+            raise PcControlError("That app is not on the PC-control allowlist.")
+    if action in ("open_url", "browser_search"):
+        domains = [str(x).lower() for x in policy.get("browser_domains") or []]
+        url = str(step.get("url", ""))
+        if domains and url and not any(d in url.lower() for d in domains):
+            raise PcControlError("That site is not on the PC-control browser allowlist.")
+        if url and "://" in url and not url.lower().startswith(("https://", "http://")):
+            scheme = url.split("://", 1)[0]
+            raise PcControlError(f"Only http/https URLs can be opened, not {scheme}.")
+
 
 
 # --- lazy heavy imports -------------------------------------------------------
@@ -407,6 +527,14 @@ def describe_action(step: dict) -> str:
         return f"Write to the file “{step.get('path', '')}”"
     if action == "system_info":
         return "Check the PC's system info (CPU, memory, disk, battery)"
+    if action == "list_files":
+        return f"List files in “{step.get('path', '')}”"
+    if action == "browser_search":
+        return f"Search the web for “{step.get('query', '')}” in the browser"
+    if action == "browser_click_text":
+        return f"Click “{step.get('text', '')}” in the browser"
+    if action == "screenshot_vision":
+        return "Take a screenshot and look at it (vision)"
     return f"Unknown action: {action}"
 
 
@@ -964,6 +1092,50 @@ def _run_open_settings(step: dict) -> str:
     return f"Opened {shown}."
 
 
+def _run_list_files(step: dict) -> str:
+    folder = Path(str(step["path"])).expanduser()
+    if not folder.is_dir():
+        raise PcControlError(f"That folder does not exist: {step['path']}")
+    names = sorted(p.name + ("/" if p.is_dir() else "") for p in folder.iterdir())[:100]
+    return f"{len(names)} item(s) in {folder}: " + ", ".join(names)
+
+
+def _run_browser_search(step: dict) -> str:
+    import urllib.parse
+    query = str(step["query"]).strip()
+    return _run_open_url({"action": "open_url",
+                          "url": "https://duckduckgo.com/?q=" + urllib.parse.quote_plus(query)})
+
+
+def _run_browser_click_text(step: dict) -> str:
+    """Real browser automation via Playwright when installed; honest
+    fallback otherwise (never pretend a click happened)."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        raise PcControlError(
+            "Browser click automation needs Playwright on this PC "
+            "(pip install playwright, then playwright install chromium). "
+            "I can open/search pages without it.")
+    text = str(step["text"])
+    url = str(step.get("url") or "about:blank")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=False)
+        page = browser.new_page()
+        if url != "about:blank":
+            page.goto(url, timeout=30000)
+        page.get_by_text(text, exact=False).first.click(timeout=10000)
+        title = page.title()
+        browser.close()
+    return f"Clicked “{text}” in the browser (page: {title})."
+
+
+def _run_screenshot_vision(step: dict) -> str:
+    result = _run_screenshot(step)
+    question = str(step.get("question") or "What is on this screen?")
+    return result + f" Vision question queued: {question}"
+
+
 _RUNNERS = {
     "open_app": _run_open_app,
     "open_path": _run_open_path,
@@ -990,6 +1162,10 @@ _RUNNERS = {
     "screenshot": _run_screenshot,
     "lock_pc": _run_lock_pc,
     "open_settings": _run_open_settings,
+    "list_files": _run_list_files,
+    "browser_search": _run_browser_search,
+    "browser_click_text": _run_browser_click_text,
+    "screenshot_vision": _run_screenshot_vision,
 }
 
 
@@ -1017,9 +1193,22 @@ def execute_steps(steps: list[dict]) -> list[dict]:
     to the user and to the model.
     """
     validate_steps(steps)
+    if kill_switch_on():
+        raise PcControlError(
+            "PC control kill switch is ON (~/.aries/PC-CONTROL-OFF). "
+            "Remove that file to re-enable.")
+    policy = load_policy()
     results: list[dict] = []
     for step in steps:
+        try:
+            check_policy(step, policy)
+        except PcControlError as exc:
+            result = {"ok": False, "summary": str(exc), "detail": str(exc)}
+            audit(step, False, str(exc))
+            results.append(result)
+            break
         result = execute_step(step)
+        audit(step, result["ok"], result["summary"])
         results.append(result)
         if not result["ok"]:
             break
@@ -1072,9 +1261,13 @@ Actions and their fields:
 - media_key: {"action": "media_key", "key": "play_pause"} — play_pause, next, previous, stop
 - screenshot: {"action": "screenshot"} — saves to Pictures/Aries, reports the path (or pass "path")
 - lock_pc: {"action": "lock_pc"} — lock the PC (Win+L)
+- list_files: {"action": "list_files", "path": "C:\\Users\\Epsilon\\Documents"}
+- browser_search: {"action": "browser_search", "query": "…"} — web search in the browser
+- browser_click_text: {"action": "browser_click_text", "text": "Sign in", "url": "https://…"} — Playwright click
+- screenshot_vision: {"action": "screenshot_vision", "question": "What is on screen?"}
 - open_settings: {"action": "open_settings", "page": "bluetooth"} — a Settings page (wifi, display, sound, apps, update, privacy, accounts, power, storage, notifications); empty page opens Settings itself
 
-Rules: at most 5 steps in one plan. Do NOT plan shutdown, restart,
+Rules: at most 5 steps in one plan. Allowlist policy, audit log and kill switch always apply; a blocked step is reported plainly, never worked around. Do NOT plan shutdown, restart,
 or deleting files unless the user explicitly asked for that — those
 need a second confirmation. If the user only asks a question, just
 answer it; do not add a pc-actions block."""

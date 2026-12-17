@@ -73,9 +73,9 @@ def _fake_gui():
 
 
 class TestActionSet(unittest.TestCase):
-    def test_twenty_five_actions(self):
-        self.assertEqual(len(ACTIONS), 25,
-                         "0.6.0 must have 25 PC actions (12 old + 13 new)")
+    def test_twenty_nine_actions(self):
+        self.assertEqual(len(ACTIONS), 29,
+            "enhanced build must have 29 PC actions (25 + list/browser/vision)")
         for name in ("open_url", "press_keys", "window_minimise",
                      "window_maximise", "window_restore", "window_close",
                      "volume_up", "volume_down", "volume_mute",
