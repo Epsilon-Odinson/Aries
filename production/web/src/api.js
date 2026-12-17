@@ -509,6 +509,11 @@ export const api = {
     return api.upload("/api/face/verify", form);
   },
   removeFace: () => call("/api/face/remove", { method: "POST" }),
+  enrollFaceFrames: (frames, name, pin) => { const f=new FormData(); frames.forEach((x,i)=>f.append("files",x,`face-${i}.jpg`)); f.append("name",name||""); f.append("pin",pin||""); return api.upload("/api/face/enroll-multi",f); },
+  verifyFaceFrames: (frames) => { const f=new FormData(); frames.forEach((x,i)=>f.append("files",x,`face-${i}.jpg`)); return api.upload("/api/face/verify-live",f); },
+  enrollVoiceprint: (samples) => { const f=new FormData(); samples.forEach((x,i)=>f.append("files",x,`voice-${i}.wav`)); return api.upload("/api/voiceprint/enroll",f); },
+  verifyVoiceprint: (sample) => { const f=new FormData(); f.append("file",sample,"voice.wav"); return api.upload("/api/voiceprint/verify",f); },
+  removeVoiceprint: () => call("/api/voiceprint/remove",{method:"POST"}),
   setPin: (pin) =>
     call("/api/face/set-pin", { method: "POST", body: JSON.stringify({ pin }) }),
   unlockPin: (pin) =>

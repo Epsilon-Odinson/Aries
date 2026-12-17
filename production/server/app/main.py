@@ -44,6 +44,7 @@ from sqlalchemy.orm import Session
 from . import auth as auth_mod
 from . import connections as conn_mod
 from . import face as face_mod
+from . import speaker as speaker_mod
 from . import secretary as secretary_mod
 from . import skills as skills_mod
 from . import sync as sync_mod
@@ -149,10 +150,11 @@ def health():
     return {
         "ok": True,
         "service": "aries",
-        "version": "0.6.0",
+        "version": "0.7.0",
         "key_configured": bool(os.getenv("NVIDIA_API_KEY")),
         "vision_configured": bool(os.getenv("VISION_MODEL")),
         "elevenlabs_configured": voice_mod.configured(),
+        "voice_provider": voice_mod.provider(),
         "db": "postgres" if _db_url.startswith(("postgres://", "postgresql://")) else "sqlite",
     }
 
@@ -251,12 +253,12 @@ class TTSIn(BaseModel):
 @app.post("/api/tts")
 def tts(body: TTSIn, user: User = Depends(get_current_user)):
     try:
-        audio = voice_mod.synthesize(body.text, body.voice_id)
+        audio, media = voice_mod.synthesize_with_type(body.text, body.voice_id)
     except voice_mod.VoiceNotConfigured:
         raise HTTPException(503, "voice service not configured") from None
     except voice_mod.VoiceError as exc:
         raise HTTPException(502, str(exc)) from exc
-    return Response(content=audio, media_type="audio/mpeg")
+    return Response(content=audio, media_type=media)
 
 
 @app.get("/api/voices")
@@ -420,6 +422,7 @@ def state(
             "enrolled": bool(face),
             "login_enabled": get_setting(db, user_key, "face_login") == "always",
             "has_pin": bool(face and face.pin_hash),
+            "voiceprint_enrolled": speaker_mod.enrolled(user_key),
         },
         "messages": [
             {
@@ -2989,6 +2992,44 @@ def unlock_pin(body: PinIn, db: Session = Depends(get_db), user_key: str = Depen
         raise HTTPException(400, "No PIN set")
     return {"ok": row.pin_hash == face_mod.pin_hash(body.pin)}
 
+
+
+@app.post("/api/face/enroll-multi")
+async def enroll_face_multi(files: list[UploadFile] = File(...), name: str = Form(""), pin: str = Form(""), db: Session = Depends(get_db), user_key: str = Depends(current_key)):
+    samples=[await f.read() for f in files[:12]]
+    try: result=face_mod.enroll_multi(user_key,samples)
+    except RuntimeError as exc: raise HTTPException(503,str(exc)) from exc
+    if not result.get("ok"): raise HTTPException(400,result.get("error","Enrollment failed"))
+    row=db.query(FaceEnrollment).filter_by(user_key=user_key).first() or FaceEnrollment(user_key=user_key)
+    db.add(row); row.name=name or row.name
+    if pin: row.pin_hash=face_mod.pin_hash(pin)
+    db.commit(); set_setting(db,user_key,"face_login","always")
+    return result
+
+@app.post("/api/face/verify-live")
+async def verify_face_live(files: list[UploadFile] = File(...), user_key: str = Depends(current_key)):
+    frames=[await f.read() for f in files[:10]]
+    try: result=face_mod.verify_live(user_key,frames)
+    except RuntimeError as exc: raise HTTPException(503,str(exc)) from exc
+    if not result.get("ok"): raise HTTPException(400,result.get("error","Verification failed"))
+    return result
+
+@app.post("/api/voiceprint/enroll")
+async def enroll_voiceprint(files: list[UploadFile] = File(...), user_key: str = Depends(current_key)):
+    samples=[await f.read() for f in files[:5]]
+    try: return speaker_mod.enroll(user_key,samples)
+    except ValueError as exc: raise HTTPException(400,str(exc)) from exc
+
+@app.post("/api/voiceprint/verify")
+async def verify_voiceprint(file: UploadFile = File(...), user_key: str = Depends(current_key)):
+    try: result=speaker_mod.verify(user_key,await file.read())
+    except ValueError as exc: raise HTTPException(400,str(exc)) from exc
+    if not result.get("ok"): raise HTTPException(400,result.get("error","Verification failed"))
+    return result
+
+@app.post("/api/voiceprint/remove")
+def remove_voiceprint(user_key: str = Depends(current_key)):
+    speaker_mod.remove(user_key); return {"ok":True}
 
 # ---------------------------------------------------------------- screenshot
 

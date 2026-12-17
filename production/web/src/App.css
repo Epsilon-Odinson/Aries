@@ -792,3 +792,18 @@ body.desktop-mini .face-btn { cursor: pointer; -webkit-app-region: no-drag; }
 }
 .test-row .ok { color: #7dff9e; font-weight: 700; }
 .test-row .bad { color: #ff9d9d; font-weight: 700; }
+
+/* Sci-fi HUD chat (0.7.0) */
+.stage{position:relative}
+.stage::before{content:"";position:absolute;inset:4% 2%;pointer-events:none;background:linear-gradient(rgba(53,224,255,.05) 1px,transparent 1px),linear-gradient(90deg,rgba(143,77,255,.05) 1px,transparent 1px);background-size:36px 36px;mask-image:radial-gradient(circle,black,transparent 75%)}
+.hud-panel{position:relative;padding:18px 20px;background:linear-gradient(135deg,rgba(10,20,40,.72),rgba(35,5,65,.62));border:1px solid rgba(53,224,255,.45);clip-path:polygon(14px 0,100% 0,100% calc(100% - 14px),calc(100% - 14px) 100%,0 100%,0 14px);box-shadow:0 0 24px rgba(53,224,255,.18),inset 0 0 28px rgba(143,77,255,.14);backdrop-filter:blur(8px)}
+.hud-panel::after{content:"";position:absolute;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,transparent 0 3px,rgba(255,255,255,.025) 3px 4px)}
+.hud-tag{font:700 10px/1.4 ui-monospace,monospace;letter-spacing:.22em;color:#35e0ff;text-shadow:0 0 10px #35e0ff;margin-bottom:8px}
+.decode-text{animation:decodeIn .45s ease both;text-shadow:0 0 12px rgba(183,139,255,.35)}
+@keyframes decodeIn{from{opacity:.25;filter:blur(3px);transform:translateY(4px)}to{opacity:1;filter:none;transform:none}}
+.type-caret{color:#35e0ff;text-shadow:0 0 12px #35e0ff;animation:caretBlink .7s steps(1) infinite}
+@keyframes caretBlink{50%{opacity:0}}
+.composer-row{border:1px solid rgba(53,224,255,.4)!important;box-shadow:0 0 18px rgba(53,224,255,.16);clip-path:polygon(10px 0,100% 0,100% calc(100% - 10px),calc(100% - 10px) 100%,0 100%,0 10px)}
+.status{font-family:ui-monospace,monospace;letter-spacing:.2em}
+.biometric-panel{margin-top:12px;padding:12px;border:1px solid rgba(53,224,255,.35);background:rgba(5,15,35,.45)}
+@media (prefers-reduced-motion:reduce){.decode-text,.type-caret{animation:none}}

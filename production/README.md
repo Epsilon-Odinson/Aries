@@ -1,6 +1,6 @@
 # Aries — production build
 
-Private SaaS companion for Epsilon and Kelfy until it goes commercial.
+Private companion for Epsilon and Kelfy only — never commercial, no SaaS.
 FastAPI backend + Vite React frontend, one Docker service on Render,
 deployed from this directory. Live site: https://aries-ahvo.onrender.com
 
@@ -160,3 +160,10 @@ that.
 - `production/MEMORY.md` is a redacted placeholder ("User memory is
   stored in the private vault"), so it is safe to include in prompts.
   Real memories live in the Postgres vault, per account.
+
+## Aries 0.7.0 — biometrics, clap wake, sci-fi HUD, free voice
+- Camera face enrollment (6 live frames) + live verification with motion/liveness; PIN backup.
+- Voiceprint speaker recognition (local MFCC embedding, per account).
+- Clap twice to wake (Settings → Aries toggle; adaptive transient detector).
+- Sci-fi HUD chat: scanlines, corner-cut panels, streaming decode text.
+- Free/open TTS: Kokoro-82M primary (Apache-2.0 code+weights, CPU/Windows; `pip install kokoro` + espeak-ng), Piper fallback (GPL-3.0 engine, per-voice licence; set `ARIES_PIPER_MODEL`), ElevenLabs optional. Coqui XTTS-v2 not bundled: CPML non-commercial weights and GPU-heavy. Private only — never commercial.

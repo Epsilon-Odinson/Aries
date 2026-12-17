@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Veil from "./Veil.jsx";
 import Face from "./Face.jsx";
+import { BiometricPanel, captureFaceFrames, captureVoice, useDoubleClap } from "./Biometrics.jsx";
 import { api, local, isDesktop, getToken, setToken, getEngine, setEngine, isNetworkError } from "./api.js";
 
 // Desktop shell only: does a message look like a PC action (open an
@@ -318,6 +319,7 @@ export default function App() {
   const [mini, setMini] = useState(false);
   const [talkBack, setTalkBack] = useState(true);
   const [wakeOn, setWakeOn] = useState(false);
+  const [clapOn, setClapOn] = useState(() => localStorage.getItem("aries-clap-wake") === "1");
   const [listening, setListening] = useState(false);
   const [permPrompt, setPermPrompt] = useState(null);
   const [due, setDue] = useState([]);
@@ -858,6 +860,14 @@ export default function App() {
     }
   }
 
+  useDoubleClap(clapOn && !locked, () => {
+    const now = Date.now(); if (now - lastWakeAt.current < 5000) return; lastWakeAt.current = now;
+    setMini(false); const greet = "Aries active. Ready to cook.";
+    setMessages((m) => [...m, { role: "aries", content: greet }]);
+    speak(greet, true, (m) => setNotice(m)); setTimeout(startDictation, 900);
+  });
+  useEffect(() => { localStorage.setItem("aries-clap-wake", clapOn ? "1" : "0"); }, [clapOn]);
+
   useEffect(() => {
     if (!wakeOn) {
       wakeRef.current?.stop?.();
@@ -1092,6 +1102,8 @@ export default function App() {
           setTalkBack={setTalkBack}
           wakeOn={wakeOn}
           setWakeOn={setWakeOn}
+          clapOn={clapOn}
+          setClapOn={setClapOn}
           grain={grain}
           setGrain={setGrain}
           onBurst={() => setBurstSignal((n) => n + 1)}
@@ -1115,8 +1127,9 @@ export default function App() {
 function LatestReply({ message, typed }) {
   if (!message) return <p className="latest-hint">Ask Aries anything — or tap the mic and talk.</p>;
   return (
-    <div className="latest-reply">
-      <p onClick={typed.finish} title="Tap to show the full reply">
+    <div className="latest-reply hud-panel">
+      <div className="hud-tag">ARIES // RESPONSE {message.streaming ? "STREAMING" : "DECODED"}</div>
+      <p className="decode-text" onClick={typed.finish} title="Tap to show the full reply">
         {typed.shown}
         {!typed.done && <span className="type-caret">▍</span>}
       </p>
@@ -1193,8 +1206,10 @@ function LockScreen({ data, onUnlock }) {
       <Face state="idle" />
       <h1>ARIES</h1>
       <p>{msg}</p>
+      <button onClick={async()=>{setMsg("Scanning live face — move naturally…");try{const r=await api.verifyFaceFrames(await captureFaceFrames());if(r.match){setMsg("Welcome back, Supreme.");onUnlock();}else setMsg(r.error||"That face doesn't match. Try again, or use your PIN.");}catch(e){setMsg(e.message);}}}>Unlock with camera face</button>
+      <button onClick={async()=>{setMsg("Listening — say your phrase…");try{const r=await api.verifyVoiceprint(await captureVoice());if(r.match){setMsg("Voice recognised. Welcome back.");onUnlock();}else setMsg("Voice did not match. Use face or PIN.");}catch(e){setMsg(e.message);}}}>Unlock with my voice</button>
       <input type="file" accept="image/*" onChange={(e) => setFile(e.target.files[0])} />
-      <button onClick={verify}>Unlock with my face</button>
+      <button onClick={verify}>Unlock with face photo</button>
       <div className="pin-row">
         <input type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Unlock PIN" />
         <button onClick={unlockPin}>Unlock with PIN</button>
@@ -2485,7 +2500,7 @@ function VoiceSelfTest({ elevenConfigured, elevenDefaultName }) {
   );
 }
 
-function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setUseSearch, talkBack, setTalkBack, wakeOn, setWakeOn, grain, setGrain, onBurst, elevenVoices, elevenConfigured, elevenDefaultId, elevenDefaultName }) {
+function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setUseSearch, talkBack, setTalkBack, wakeOn, setWakeOn, clapOn, setClapOn, grain, setGrain, onBurst, elevenVoices, elevenConfigured, elevenDefaultId, elevenDefaultName }) {
   const [person, setPerson] = useState(data.personality);
   const [profile, setProfile] = useState(data.profile);
   const [memText, setMemText] = useState("");
@@ -2614,11 +2629,14 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
             <button className="pill" type="button" aria-pressed={wakeOn} onClick={() => setWakeOn((v) => !v)}>
               Wake phrase (“Hey Aries”)
             </button>
+            <button className="pill" type="button" aria-pressed={clapOn} onClick={() => setClapOn((v) => !v)}>
+              Clap twice to wake
+            </button>
             <button className="pill" type="button" aria-pressed={useSearch} onClick={() => setUseSearch((v) => !v)}>
               Search the web
             </button>
           </div>
-          <p className="fine">Talk back reads Aries' replies aloud. Wake phrase listens for “Hey Aries”. Web search is on — Aries checks live info for each answer. Turn it off to answer from what it already knows.</p>
+          <p className="fine">Talk back reads Aries' replies aloud. Wake phrase listens for “Hey Aries”; clap twice also wakes Aries. Web search is on — Aries checks live info for each answer. Turn it off to answer from what it already knows.</p>
           <VoiceSelfTest elevenConfigured={elevenConfigured} elevenDefaultName={elevenDefaultName} />
         </section>
       )}
@@ -2770,6 +2788,7 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
           <input type="file" accept="image/*" onChange={(e) => setFaceFile(e.target.files[0])} />
           <input type="password" value={facePin} onChange={(e) => setFacePin(e.target.value)} placeholder="Unlock PIN (optional)" />
           <button onClick={enroll}>Enroll my face</button>
+          <BiometricPanel data={data} name={profile.name} pin={facePin} onMsg={setMsg} />
           {data.face?.enrolled && <button onClick={() => { if (confirm("Remove face enrollment?")) api.removeFace().then(onClose); }}>Remove enrollment</button>}
           <p className="fine">Face login is a convenience lock, not high security. Set a PIN as a backup way to unlock.</p>
         </section>
@@ -2792,7 +2811,7 @@ function MoreSheet({ data, user, onLogout, tab, setTab, onClose, useSearch, setU
             your PC — the cloud is only a backup.</p>
           <p><strong>Engine key:</strong> on this PC it's saved securely on your
             PC; in the cloud you never have to think about it. Aries is private
-            to Epsilon and Kelfy until it goes commercial.</p>
+            to Epsilon and Kelfy only — never commercial.</p>
           <a className="download-btn" href="https://github.com/Epsilon-Odinson/Aries/releases/download/v0.9.0-desktop/Aries-Setup.exe">Download for Windows (Installer)</a>
           <p style={{ marginTop: "8px" }}>The installer sets up Aries, offers a desktop shortcut and a taskbar pin. Prefer the portable single file instead? Get <a href="https://github.com/Epsilon-Odinson/Aries/releases/download/v0.9.0-desktop/Aries.exe">Aries.exe</a>.</p>
         </section>
